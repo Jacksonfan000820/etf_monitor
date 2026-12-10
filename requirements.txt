@@ -1,4 +1,11 @@
-# 必须用 /usr/bin/python3（macOS 系统 Python 3.9）。
-# playwright / curl_cffi 只装在该解释器下。
+# 本机生产环境必须用 /usr/bin/python3（macOS 系统 Python 3.9.6）。
+# playwright / curl_cffi / exchange_calendars 只装在该解释器下。
 curl_cffi>=0.7.0
 playwright>=1.45.0
+
+# 交易日历：统一用 exchange_calendars（3.9 可用，market-digest 也在用）。
+# 不要换成 pandas_market_calendars —— 4.4+ 要求 Python >=3.10，
+# 会让本机 3.9 直接 TypeError: unsupported operand type(s) for |。
+exchange-calendars>=4.5
+pandas>=2.0
+tzdata>=2024.1

@@ -4,29 +4,32 @@
 
 设计原则
 --------
-1. 表头驱动解析：每次抓取都从 Farside 的 <thead> 动态读出 ticker 顺序，
-   不再按位置硬编码列名 —— 这是历史上所有"列错位"事故的根因。
-2. 长表存储：flows(date, asset, ticker, flow)。新增基金自动适配，不需要 ALTER TABLE。
-3. '-' 与 0 严格区分：'-' 存 NULL（未报送），0.0 存 0.0（真实零流）。
+1. **表头驱动解析**：列名每次从 Farside 页面表头动态读出（`flow_quality.discover_columns`），
+   不再按位置硬编码 —— 这是历史上所有"列错位"事故的根因。出现未登记基金直接报错。
+2. **长表存储**：flows(date, asset, ticker, flow)。新增基金自动适配，不需要 ALTER TABLE。
+3. **'-' 与 0 严格区分**：'-' 存 NULL（未报送），0.0 存 0.0（真实零流）。
    未报送日不再被当成"零流入"混进 7 日 / 30 日窗口。
-4. 一次抓全量历史：Farside 的 all-data 页含完整历史，每次运行顺带校正历史回改。
-5. 完整性判定：complete = 每只基金都已报送；未上市期间（首报日之前）视为 N/A 不算缺失。
+4. **一次抓全量历史**：Farside 的 all-data 页含完整历史，每次运行顺带校正历史回改。
+5. **完整性分级**：complete / minor / major，缺头号基金（IBIT / ETHA）一律判 major，
+   因为实证 3 次方向翻转都发生在缺头号基金时。
+6. **交易日历用交易所真实会话**：不靠"工作日 − 硬编码假期"，提前收盘（13:00 ET）也精确。
 
 对外接口（供 etf_db.py / enhanced_etf_report.py / 巡检脚本复用）
 """
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, 'etf_flows.db')
+import flow_quality as fq
 
-SCHEMA_VERSION = 2
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get('ETF_DB_PATH') or os.path.join(BASE_DIR, 'etf_flows.db')
+
+SCHEMA_VERSION = 3
 
 # ---------------------------------------------------------------- 资产定义
 
@@ -40,6 +43,9 @@ ASSETS = {
             'BRRR': 'Valkyrie', 'HODL': 'VanEck', 'BTCW': 'WisdomTree',
             'MSBT': '摩根士丹利', 'GBTC': '灰度', 'BTC': '灰度Mini',
         },
+        # DEFI 已清盘，只在历史里有列；不强制出现，但登记了中文名。
+        'optional': {'DEFI'},
+        'optional_names': {'DEFI': '已清盘'},
     },
     'ETH': {
         'url': 'https://farside.co.uk/ethereum-etf-flow-all-data/',
@@ -50,59 +56,65 @@ ASSETS = {
             'QETH': 'Invesco', 'EZET': '富兰克林', 'MSSE': '摩根士丹利',
             'ETHE': '灰度', 'ETH': '灰度Mini',
         },
+        'optional': set(),
+        'optional_names': {},
     },
 }
+
+for _asset, _cfg in ASSETS.items():
+    _cfg.setdefault('optional', set())
 
 # 配色语义（主人指定）：绿 = 流入，红 = 流出。BTC 深色 / ETH 浅色。
 POS_COLOR = '#16a34a'
 NEG_COLOR = '#dc2626'
 ZERO_COLOR = '#94a3b8'
 
+# Farside 收盘后到放出 Total 的滞后（小时）。实测 1-3h，留 4h 余量。
+PUBLISH_LAG_HOURS = 4
+
 # ---------------------------------------------------------------- 交易日历
 
-# 美股休市日（Farside 无数据）。2025-2027 全量列出，跨年后不必改代码。
-US_HOLIDAYS = {
-    # 2025
-    '2025-01-01', '2025-01-20', '2025-02-17', '2025-04-18', '2025-05-26',
-    '2025-06-19', '2025-07-04', '2025-09-01', '2025-11-27', '2025-12-25',
-    # 2026
-    '2026-01-01', '2026-01-19', '2026-02-16', '2026-04-03', '2026-05-25',
-    '2026-06-19', '2026-07-03', '2026-09-07', '2026-11-26', '2026-12-25',
-    # 2027
-    '2027-01-01', '2027-01-18', '2027-02-15', '2027-03-26', '2027-05-31',
-    '2027-06-18', '2027-07-05', '2027-09-06', '2027-11-25', '2027-12-24',
-}
 
-
-def is_us_trading_day(d: date) -> bool:
-    if d.weekday() >= 5:
-        return False
-    return d.isoformat() not in US_HOLIDAYS
-
-
-def prev_us_trading_day(d: date) -> date:
-    d -= timedelta(days=1)
-    for _ in range(15):
-        if is_us_trading_day(d):
-            return d
-        d -= timedelta(days=1)
-    raise RuntimeError('往前 15 天找不到美股交易日，日历有问题')
+def trading_sessions(now: datetime, count: int = 30) -> list[str]:
+    """截至 now 已收盘的最近 count 个 NYSE 交易日（升序 ISO 日期）。"""
+    return fq.completed_sessions(now, count)
 
 
 def expected_latest_trading_day(now: datetime | None = None) -> date:
-    """按北京时间推算 Farside 此刻应当已发布的最新一个美股交易日。
+    """此刻 Farside 上**应当**已经发布的最新一个美股交易日。
 
-    Farside 在 US 工作日 16:00-20:00 ET 发布 ≈ 北京时间次日 04:00-08:00。
-    故北京时间 08:00 之后，最近一个已收盘的美股交易日应已到位；08:00 之前则再往前一个。
+    不是"最近收盘日"——收盘到出数还有滞后。取最近收盘日，若它收盘至今
+    不足 PUBLISH_LAG_HOURS，就退到再前一个交易日。
+    这样在 07:00（数据还没出）不会误报"缺失"，在 10:00（已出）也不会漏报。
     """
-    now = now or datetime.now()
-    back = 1 if now.hour >= 8 else 2
-    d = now.date() - timedelta(days=back)
-    for _ in range(15):
-        if is_us_trading_day(d):
-            return d
-        d -= timedelta(days=1)
-    raise RuntimeError('往前 15 天找不到美股交易日，日历有问题')
+    from datetime import timezone
+
+    now = now or datetime.now(fq.BEIJING)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=fq.BEIJING)
+
+    sessions = trading_sessions(now, count=10)
+    if not sessions:
+        raise RuntimeError('交易所日历里取不到交易日')
+
+    closes = dict(fq._xnys_sessions())
+    reference = now.astimezone(timezone.utc)
+    for day in reversed(sessions):
+        close = closes.get(day)
+        if close is None:
+            continue
+        if reference - close >= timedelta(hours=PUBLISH_LAG_HOURS):
+            return date.fromisoformat(day)
+
+    return date.fromisoformat(sessions[0])
+
+
+def is_us_trading_day(d: date) -> bool:
+    """该日是否 NYSE 交易日。"""
+    import exchange_calendars as xcals
+
+    return bool(xcals.get_calendar('XNYS').is_session(d.isoformat()))
+
 
 # ---------------------------------------------------------------- 数据库
 
@@ -117,7 +129,8 @@ CREATE TABLE IF NOT EXISTS flows (
 CREATE TABLE IF NOT EXISTS daily (
     date       TEXT NOT NULL,
     asset      TEXT NOT NULL,
-    total      REAL,              -- Farside Total 列；全部未报送时为 NULL
+    total      REAL,              -- 当日净额；全部未报送时为 NULL
+    published  REAL,              -- Farside 原样 Total 列（可能只是部分合计）
     n_reported INTEGER NOT NULL,  -- 当日已报送基金数
     n_active   INTEGER NOT NULL,  -- 当时已上市基金数
     complete   INTEGER NOT NULL,  -- 1 = 全部已上市基金均已报送
@@ -158,6 +171,10 @@ def connect(db_path: str | None = None, readonly: bool = False) -> sqlite3.Conne
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    # 幂等增补：v2 库没有 published 列，补上（旧行留 NULL，不影响计算）
+    cols = {row[1] for row in conn.execute('PRAGMA table_info(daily)')}
+    if 'published' not in cols:
+        conn.execute('ALTER TABLE daily ADD COLUMN published REAL')
     conn.commit()
 
 
@@ -186,175 +203,116 @@ def migrate_legacy(conn: sqlite3.Connection) -> list[str]:
 _UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
        '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 
-_MONTHS = {m: i + 1 for i, m in enumerate(
-    ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'])}
-
-_TAG_RE = re.compile(r'<[^>]+>')
-_DATE_RE = re.compile(r'^(\d{1,2})\s+([A-Z][a-z]{2})\s+(\d{4})$')
-_ENTITY_RE = re.compile(r'&(nbsp|#160|amp|#39|quot);')
-
-
-def _clean(cell: str) -> str:
-    text = _TAG_RE.sub('', cell)
-    text = _ENTITY_RE.sub(
-        lambda m: {'nbsp': ' ', '#160': ' ', 'amp': '&', '#39': "'", 'quot': '"'}[m.group(1)], text)
-    return text.replace('\u00a0', ' ').strip()
-
-
-def _num(text: str) -> float | None:
-    """Farside 数值：'123.4' / '(123.4)' 负数 / '1,234.5' / '-' 未报送。"""
-    s = text.replace(',', '').replace('$', '').strip()
-    if s in ('', '-', 'NA', 'N/A'):
-        return None
-    neg = s.startswith('(') and s.endswith(')')
-    if neg:
-        s = s[1:-1]
-    try:
-        v = float(s)
-    except ValueError:
-        return None
-    return -v if neg else v
-
-
-def parse_farside_html(html: str) -> tuple[list[str], list[dict]]:
-    """从 Farside 页面解析出 (ticker 顺序, 每日记录)。
-
-    表头从 <thead> 动态读取 —— Farside 增删基金时无需改代码。
-    """
-    ths = [_clean(t) for t in re.findall(r'<th[^>]*>(.*?)</th>', html, re.S)]
-    try:
-        idx_total = ths.index('Total')
-    except ValueError:
-        raise ValueError('Farside 页面结构变了：找不到 Total 表头')
-    tickers = [t for t in ths[:idx_total] if t and t != 'Date']
-    if not tickers:
-        raise ValueError('Farside 页面结构变了：表头里没有基金列')
-
-    expect = len(tickers) + 1  # 基金列 + Total
-    records = []
-    for tr in re.findall(r'<tr[^>]*>(.*?)</tr>', html, re.S):
-        cells = [_clean(c) for c in re.findall(r'<td[^>]*>(.*?)</td>', tr, re.S)]
-        if not cells:
-            continue
-        m = _DATE_RE.match(cells[0])
-        if not m:
-            continue  # Total / Average / Maximum / Minimum 等汇总行
-        day, mon, year = int(m.group(1)), _MONTHS.get(m.group(2)), int(m.group(3))
-        if not mon:
-            continue
-        vals = cells[1:]
-        if len(vals) < expect:
-            continue  # 结构不完整的行直接跳过，不猜
-        flows = {}
-        for i, tk in enumerate(tickers):
-            flows[tk] = _num(vals[i])
-        total = _num(vals[len(tickers)])
-        records.append({
-            'date': f'{year:04d}-{mon:02d}-{day:02d}',
-            'flows': flows,
-            'total': total,
-        })
-    records.sort(key=lambda r: r['date'])
-    return tickers, records
-
 
 def fetch_farside(asset: str, tries: int = 4) -> tuple[list[str], list[dict]]:
-    """抓单资产全量历史。Cloudflare 首抓常被拦，重试即可。"""
+    """抓单个资产的全量历史。返回 (ticker 顺序, 每日记录)。
+
+    Cloudflare 首抓常被拦，重试即可。解析全程 fail-closed：
+    页面结构不对就抛错，不会把错位的列当数据写进库。
+    """
     from curl_cffi import requests
 
-    url = ASSETS[asset]['url']
+    cfg = ASSETS[asset]
+    known = set(cfg['names']) | cfg['optional']
     last_err = None
-    for i in range(1, tries + 1):
+    for attempt in range(1, tries + 1):
         try:
-            r = requests.get(url, impersonate='chrome131',
-                             headers={'User-Agent': _UA}, timeout=25)
-            html = r.text
-            if r.status_code == 200 and 'Just a moment' not in html and 'ETF' in html:
-                return parse_farside_html(html)
-            last_err = f'status={r.status_code} challenge={"Just a moment" in html}'
+            resp = requests.get(cfg['url'], impersonate='chrome131',
+                                headers={'User-Agent': _UA}, timeout=25)
+            html = resp.text
+            if resp.status_code != 200 or 'Just a moment' in html or 'ETF' not in html:
+                last_err = (f'status={resp.status_code} '
+                            f'challenge={"Just a moment" in html} len={len(html)}')
+            else:
+                tickers = fq.discover_columns(html, known, cfg['optional'])
+                records = fq.parse_table(html, tickers, cfg['optional'])
+                today = datetime.now(fq.BEIJING).date().isoformat()
+                future = [r['date'] for r in records if r['date'] > today]
+                if future:
+                    raise ValueError(f'{asset} 出现未来日期：{future[:3]}')
+                return tickers, records
+        except ValueError:
+            raise  # 结构性问题重试也没用，立即暴露
         except Exception as e:  # noqa: BLE001 - 网络异常统一重试
             last_err = f'{type(e).__name__}: {e}'
-        if i < tries:
-            time.sleep(1.5 * i)
+        if attempt < tries:
+            time.sleep(1.2 * attempt)
     raise RuntimeError(f'{asset} 抓取失败（{tries} 次）：{last_err}')
 
 # ---------------------------------------------------------------- 价格 / 情绪
 
 # 本机实测：binance.com / coinbase / kraken / coingecko 全部超时（被网络环境拦），
 # data-api.binance.vision（币安公共数据镜像）0.3s、mempool.space 0.7s 可用。
-PRICE_SOURCES = [
-    ('binance-vision',
-     'https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT',
-     'https://data-api.binance.vision/api/v3/ticker/price?symbol=ETHUSDT',
-     lambda d: float(d['price'])),
-    ('mempool',
-     'https://mempool.space/api/v1/prices',
-     'https://mempool.space/api/v1/prices',
-     lambda d: float(d['USD'])),
-]
+_BINANCE = ('https://data-api.binance.vision/api/v3/ticker/price?symbols='
+            '["BTCUSDT","ETHUSDT"]')
+_MEMPOOL = 'https://mempool.space/api/v1/prices'
+_FNG = 'https://api.alternative.me/fng/?limit=1'
 
-# mempool 一次返回两币种，单独处理
-def _fetch_prices() -> dict:
+
+def fetch_prices() -> dict:
+    """价格 + 恐慌贪婪。任一源失败只让对应字段为 None，绝不返回假值。"""
     from curl_cffi import requests
 
     out = {'btc': None, 'eth': None, 'fg': None, 'source': None}
 
-    # --- 1. 币安公共镜像（主源，一次请求拿两个币） ---
     try:
-        r = requests.get(
-            'https://data-api.binance.vision/api/v3/ticker/price?symbols=["BTCUSDT","ETHUSDT"]',
-            impersonate='chrome131', headers={'User-Agent': _UA}, timeout=6)
-        data = {d['symbol']: float(d['price']) for d in r.json()}
-        out['btc'], out['eth'] = data.get('BTCUSDT'), data.get('ETHUSDT')
-        if out['btc'] and out['eth']:
-            out['source'] = 'binance-vision'
+        resp = requests.get(_BINANCE, impersonate='chrome131',
+                            headers={'User-Agent': _UA}, timeout=6)
+        quotes = {item['symbol']: float(item['price']) for item in resp.json()}
+        btc, eth = quotes.get('BTCUSDT'), quotes.get('ETHUSDT')
+        if btc and eth and 0 < btc < 1e12 and 0 < eth < 1e12:
+            out['btc'], out['eth'], out['source'] = btc, eth, 'binance-vision'
     except Exception:  # noqa: BLE001
         pass
 
-    # --- 2. mempool.space 兜底 ---
     if not (out['btc'] and out['eth']):
         try:
-            r = requests.get('https://mempool.space/api/v1/prices',
-                             impersonate='chrome131', headers={'User-Agent': _UA}, timeout=6)
-            d = r.json()
-            out['btc'] = out['btc'] or float(d['USD'])
-            out['eth'] = out['eth'] or float(d['USD'] * 0.0305)
-            out['source'] = out['source'] or 'mempool(eth=btc*估算)'
+            resp = requests.get(_MEMPOOL, impersonate='chrome131',
+                                headers={'User-Agent': _UA}, timeout=6)
+            usd = float(resp.json()['USD'])
+            if usd and 0 < usd < 1e12:
+                out['btc'] = out['btc'] or usd
+                out['source'] = out['source'] or 'mempool'
         except Exception:  # noqa: BLE001
             pass
 
-    # --- 3. 恐慌贪婪（Alternative.me） ---
     try:
-        r = requests.get('https://api.alternative.me/fng/?limit=1',
-                         impersonate='chrome131', headers={'User-Agent': _UA}, timeout=6)
-        out['fg'] = int(r.json()['data'][0]['value'])
+        resp = requests.get(_FNG, impersonate='chrome131',
+                            headers={'User-Agent': _UA}, timeout=6)
+        value = int(resp.json()['data'][0]['value'])
+        if 0 <= value <= 100:
+            out['fg'] = value
     except Exception:  # noqa: BLE001
         pass
+
     return out
 
 
 def fetch_all() -> dict:
     """并行抓 BTC / ETH / 价格，总耗时 ≈ 最慢一路。"""
-    result = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
-        fut_btc = pool.submit(fetch_farside, 'BTC')
-        fut_eth = pool.submit(fetch_farside, 'ETH')
-        fut_px = pool.submit(_fetch_prices)
-        for asset, fut in (('BTC', fut_btc), ('ETH', fut_eth)):
-            tickers, records = fut.result()
+        futures = {
+            'BTC': pool.submit(fetch_farside, 'BTC'),
+            'ETH': pool.submit(fetch_farside, 'ETH'),
+            'prices': pool.submit(fetch_prices),
+        }
+        result = {}
+        for asset in ASSETS:
+            tickers, records = futures[asset].result()
             result[asset] = {'tickers': tickers, 'records': records}
-        result['prices'] = fut_px.result()
+        result['prices'] = futures['prices'].result()
     return result
 
 # ---------------------------------------------------------------- 入库
 
+
 def _first_seen(records: list[dict], tickers: list[str]) -> dict[str, str]:
     """每只基金首次出现在数据中的日期 —— 之前的日子算"未上市"，不算缺报。"""
-    seen = {}
+    seen: dict[str, str] = {}
     for rec in records:
-        for tk in tickers:
-            if tk not in seen and rec['flows'].get(tk) is not None:
-                seen[tk] = rec['date']
+        for ticker in tickers:
+            if ticker not in seen and rec['flows'].get(ticker) is not None:
+                seen[ticker] = rec['date']
     return seen
 
 
@@ -363,41 +321,45 @@ def store(conn: sqlite3.Connection, asset: str, tickers: list[str],
     """把抓取结果写入 flows / daily，并返回统计。整段用事务，失败不留半截。"""
     init_schema(conn)
     first_seen = _first_seen(records, tickers)
-    now = datetime.now().isoformat(timespec='seconds')
+    stamp = datetime.now(fq.BEIJING).isoformat(timespec='seconds')
 
     flow_rows, daily_rows, warnings = [], [], []
     for rec in records:
-        d = rec['date']
+        day = rec['date']
         flows = rec['flows']
-        active = [tk for tk in tickers if tk not in first_seen or first_seen[tk] <= d]
-        reported = [tk for tk in active if flows.get(tk) is not None]
+        active = [t for t in tickers if first_seen.get(t, day) <= day]
+        reported = [t for t in active if flows.get(t) is not None]
         n_reported, n_active = len(reported), len(active)
         complete = 1 if n_active and n_reported == n_active else 0
 
-        for tk in tickers:
-            flow_rows.append((d, asset, tk, flows.get(tk)))
-        daily_rows.append((d, asset, rec['total'] if n_reported else None,
+        for ticker in tickers:
+            flow_rows.append((day, asset, ticker, flows.get(ticker)))
+
+        # 一只都没报的日子（节假日占位）total 必须是 NULL，不能写成 0.0，
+        # 否则会被当成"零流入交易日"污染 7/30 日窗口。
+        total = rec['published_total'] if n_reported else None
+        daily_rows.append((day, asset, total, rec['published_total'],
                            n_reported, n_active, complete))
 
-        # 自校验：已报送基金之和应等于 Total 列
-        if complete and rec['total'] is not None:
-            ssum = sum(flows[tk] for tk in active)
-            if abs(ssum - rec['total']) > 0.25:
-                warnings.append(f'{asset} {d} 明细和 {ssum:.1f} ≠ Total {rec["total"]:.1f}')
+        if complete and rec['published_total'] is not None:
+            detail = sum(flows[t] for t in active)
+            if abs(detail - rec['published_total']) > 0.25:
+                warnings.append(
+                    f'{asset} {day} 明细和 {detail:.1f} ≠ Total {rec["published_total"]:.1f}')
 
     with conn:  # 事务
         conn.executemany(
             'INSERT INTO flows(date,asset,ticker,flow) VALUES(?,?,?,?) '
             'ON CONFLICT(date,asset,ticker) DO UPDATE SET flow=excluded.flow', flow_rows)
         conn.executemany(
-            'INSERT INTO daily(date,asset,total,n_reported,n_active,complete) '
-            'VALUES(?,?,?,?,?,?) '
+            'INSERT INTO daily(date,asset,total,published,n_reported,n_active,complete) '
+            'VALUES(?,?,?,?,?,?,?) '
             'ON CONFLICT(date,asset) DO UPDATE SET total=excluded.total, '
-            'n_reported=excluded.n_reported, n_active=excluded.n_active, '
-            'complete=excluded.complete', daily_rows)
+            'published=excluded.published, n_reported=excluded.n_reported, '
+            'n_active=excluded.n_active, complete=excluded.complete', daily_rows)
         conn.execute(
             'INSERT INTO fetch_log(ts,asset,rows,latest,warnings) VALUES(?,?,?,?,?)',
-            (now, asset, len(records), records[-1]['date'] if records else None,
+            (stamp, asset, len(records), records[-1]['date'] if records else None,
              '; '.join(warnings[:5]) if warnings else None))
 
     return {
@@ -409,10 +371,10 @@ def store(conn: sqlite3.Connection, asset: str, tickers: list[str],
 
 
 def store_prices(conn: sqlite3.Connection, prices: dict, when: date | None = None) -> bool:
-    """只写有值的字段；已有当日 BTC 价时保留，不被 NULL 冲掉。"""
+    """只写有值的字段；已有当日数据时保留，不被 NULL 冲掉。"""
     if not (prices.get('btc') or prices.get('eth') or prices.get('fg')):
         return False
-    d = (when or date.today()).isoformat()
+    day = (when or datetime.now(fq.BEIJING).date()).isoformat()
     with conn:
         conn.execute(
             'INSERT INTO prices(date,btc_price,eth_price,fear_greed,fetched_at) '
@@ -422,29 +384,46 @@ def store_prices(conn: sqlite3.Connection, prices: dict, when: date | None = Non
             'eth_price=COALESCE(excluded.eth_price, prices.eth_price), '
             'fear_greed=COALESCE(excluded.fear_greed, prices.fear_greed), '
             'fetched_at=excluded.fetched_at',
-            (d, prices.get('btc'), prices.get('eth'), prices.get('fg'),
-             datetime.now().isoformat(timespec='seconds')))
+            (day, prices.get('btc'), prices.get('eth'), prices.get('fg'),
+             datetime.now(fq.BEIJING).isoformat(timespec='seconds')))
     return True
 
 # ---------------------------------------------------------------- 读取 / 汇总
 
-def load_series(conn: sqlite3.Connection, asset: str, limit: int | None = None) -> list[dict]:
-    """返回按日期升序的交易日序列（跳过整天未报送的占位行）。
 
-    每项：{date, total, complete, n_reported, n_active, flows:{ticker: value}}
+def _daily_columns(conn: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in conn.execute('PRAGMA table_info(daily)')}
+
+
+def load_series(conn: sqlite3.Connection, asset: str, limit: int | None = None) -> list[dict]:
+    """按日期升序的交易日序列（跳过整天未报送的占位行）。
+
+    每项：{date, total, published, complete, n_reported, n_active, flows:{ticker: value}}
+
+    对尚未迁移的旧库（daily 没有 published 列）也安全 —— 只读打开时不能
+    ALTER TABLE，所以这里按列是否存在决定取不取。
     """
-    sql = ('SELECT d.date, d.total, d.complete, d.n_reported, d.n_active, '
-           'f.ticker, f.flow '
+    published_expr = 'd.published' if 'published' in _daily_columns(conn) else 'NULL'
+    sql = (f'SELECT d.date, d.total, {published_expr} AS published, d.complete, '
+           'd.n_reported, d.n_active, f.ticker, f.flow '
            'FROM daily d LEFT JOIN flows f ON f.date=d.date AND f.asset=d.asset '
            'WHERE d.asset=? AND d.total IS NOT NULL '
            'ORDER BY d.date')
+    try:
+        rows = conn.execute(sql, (asset,)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if 'no such table' in str(exc):
+            raise RuntimeError(
+                f'库里还没有数据表（{exc}）。先跑 `etf_db.py --fetch` 抓一次数。') from exc
+        raise
     days: dict[str, dict] = {}
-    for row in conn.execute(sql, (asset,)):
+    for row in rows:
         day = days.get(row['date'])
         if day is None:
             day = days[row['date']] = {
                 'date': row['date'],
                 'total': row['total'],
+                'published': row['published'],
                 'complete': bool(row['complete']),
                 'n_reported': row['n_reported'],
                 'n_active': row['n_active'],
@@ -466,8 +445,7 @@ HEAD_FUND = {'BTC': 'IBIT', 'ETH': 'ETHA'}
 SEVERITY_OK, SEVERITY_MINOR, SEVERITY_MAJOR = 'ok', 'minor', 'major'
 
 
-def severity(asset: str, n_reported: int, n_active: int,
-             missing: list[str]) -> str:
+def severity(asset: str, n_reported: int, n_active: int, missing: list[str]) -> str:
     if n_active and n_reported == n_active:
         return SEVERITY_OK
     if HEAD_FUND.get(asset) in missing:
@@ -478,7 +456,8 @@ def severity(asset: str, n_reported: int, n_active: int,
 
 
 def day_missing(day: dict) -> list[str]:
-    return [tk for tk, v in day['flows'].items() if v is None]
+    """当日未报送的基金（只算已上市的）。"""
+    return [ticker for ticker, value in day['flows'].items() if value is None]
 
 
 def day_severity(asset: str, day: dict) -> str:
@@ -494,7 +473,7 @@ def window_sum(series: list[dict], n: int, asset: str | None = None) -> dict:
     win = series[-n:]
     total = sum(d['total'] for d in win)
     sev = {d['date']: (day_severity(asset, d) if asset else
-                       ('ok' if d['complete'] else 'major')) for d in win}
+                       (SEVERITY_OK if d['complete'] else SEVERITY_MAJOR)) for d in win}
     major = [k for k, v in sev.items() if v == SEVERITY_MAJOR]
     minor = [k for k, v in sev.items() if v == SEVERITY_MINOR]
     return {
@@ -513,7 +492,7 @@ def window_sum(series: list[dict], n: int, asset: str | None = None) -> dict:
 
 def latest_prices(conn: sqlite3.Connection) -> dict:
     row = conn.execute(
-        'SELECT date,btc_price,eth_price,fear_greed,fear_greed FROM prices '
+        'SELECT date,btc_price,eth_price,fear_greed FROM prices '
         'ORDER BY date DESC LIMIT 1').fetchone()
     if not row:
         return {}
@@ -524,13 +503,18 @@ def latest_prices(conn: sqlite3.Connection) -> dict:
 def db_stats(conn: sqlite3.Connection) -> dict:
     out = {}
     for asset in ASSETS:
-        r = conn.execute(
+        row = conn.execute(
             'SELECT COUNT(*), MIN(date), MAX(date) FROM daily '
             'WHERE asset=? AND total IS NOT NULL', (asset,)).fetchone()
-        out[asset] = {'days': r[0], 'first': r[1], 'last': r[2]}
-    r = conn.execute('SELECT COUNT(*), MIN(date), MAX(date) FROM prices').fetchone()
-    out['prices'] = {'days': r[0], 'first': r[1], 'last': r[2]}
+        out[asset] = {'days': row[0], 'first': row[1], 'last': row[2]}
+    row = conn.execute('SELECT COUNT(*), MIN(date), MAX(date) FROM prices').fetchone()
+    out['prices'] = {'days': row[0], 'first': row[1], 'last': row[2]}
     return out
+
+
+def names_for(asset: str) -> dict:
+    cfg = ASSETS[asset]
+    return {**cfg.get('optional_names', {}), **cfg['names']}
 
 
 def sync(db_path: str | None = None, verbose: bool = True) -> dict:
@@ -541,25 +525,25 @@ def sync(db_path: str | None = None, verbose: bool = True) -> dict:
         init_schema(conn)
         migrated = migrate_legacy(conn)
         data = fetch_all()
-        t_fetch = time.perf_counter() - t0
+        elapsed_fetch = time.perf_counter() - t0
 
-        stats = {}
+        stats: dict = {}
         for asset in ASSETS:
             stats[asset] = store(conn, asset, data[asset]['tickers'],
                                  data[asset]['records'])
-        price_ok = store_prices(conn, data['prices'])
         stats['prices'] = data['prices']
-        stats['prices_written'] = price_ok
+        stats['prices_written'] = store_prices(conn, data['prices'])
         stats['migrated'] = migrated
-        stats['elapsed_fetch'] = round(t_fetch, 2)
+        stats['elapsed_fetch'] = round(elapsed_fetch, 2)
         stats['elapsed_total'] = round(time.perf_counter() - t0, 2)
-        stats['elapsed_report'] = 0.0
+
         if verbose:
             for asset in ASSETS:
                 s = stats[asset]
-                print(f'  {asset}: {s["rows"]} 行 / {len(s["tickers"])} 只基金 / 最新 {s["latest"]}')
-                for w in s['warnings']:
-                    print(f'    ⚠ {w}')
+                print(f'  {asset}: {s["rows"]} 行 / {len(s["tickers"])} 只基金'
+                      f' / 最新 {s["latest"]}')
+                for warning in s['warnings']:
+                    print(f'    ⚠ {warning}')
             p = data['prices']
             print(f'  价格: BTC {p["btc"]} / ETH {p["eth"]} / 恐慌贪婪 {p["fg"]}'
                   f' (来源 {p["source"]})')
@@ -574,15 +558,14 @@ def sync(db_path: str | None = None, verbose: bool = True) -> dict:
 if __name__ == '__main__':
     import json
     import sys
+
     if '--selftest' in sys.argv:
-        # 本地自检：不联网，用内置样本验证解析与口径
         sample = '''
-        <table><thead><tr><th>Date</th><th>IBIT</th><th>FBTC</th><th>BTC</th><th>Total</th></tr></thead>
-        <tbody>
+        <table><tr><td>Date</td><td>IBIT</td><td>FBTC</td><td>BTC</td><td>Total</td></tr>
         <tr><td>9 Dec 2026</td><td>60.9</td><td>130.1</td><td>(4.2)</td><td>186.8</td></tr>
         <tr><td>10 Dec 2026</td><td>-</td><td>-</td><td>-</td><td>0.0</td></tr>
-        </tbody></table>'''
-        tickers, recs = parse_farside_html(sample)
-        print(json.dumps({'tickers': tickers, 'records': recs}, ensure_ascii=False, indent=2))
+        </table>'''
+        print(json.dumps(fq.parse_table(sample, ['IBIT', 'FBTC', 'BTC']),
+                         ensure_ascii=False, indent=2))
     else:
         print(json.dumps(sync(), ensure_ascii=False, indent=2, default=str))

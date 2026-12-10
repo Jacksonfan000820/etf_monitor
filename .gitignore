@@ -31,3 +31,12 @@ _vendor/
 
 # 报告归档目录
 报告归档/
+
+# 密钥与本地配置（绝不入库）
+.env
+.env.*
+.venv/
+out/
+private/
+x-posts.json
+*.zip

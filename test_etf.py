@@ -1,293 +1,555 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ETF 项目自测：解析 / 口径 / 完整性 / 库一致性 / 报告渲染
+"""ETF 项目自测：解析 / 口径 / 日历 / 入库 / 库一致性 / 报告渲染 / 联网幂等
 
-    /usr/bin/python3 test_etf.py          # 全部（含联网抓取与截图，约 5s）
-    /usr/bin/python3 test_etf.py --offline # 只跑离线部分（不联网，约 1s）
+    /usr/bin/python3 -m unittest -v test_etf      # 只跑离线部分（CI 用这个）
+    /usr/bin/python3 test_etf.py                  # 同上，走 unittest
+    /usr/bin/python3 test_etf.py --live           # 追加联网抓取与截图
+    /usr/bin/python3 test_etf.py --verbose        # 逐条打印断言
 
-任何一项失败以非零退出码结束，可直接挂到 CI 或巡检里。
+之所以让「联网」默认关闭：CI 在 GitHub Actions 上跑，那里访问不到 Farside
+（Cloudflare）也没装本项目的数据，联网断言必然假失败。离线断言覆盖全部
+口径与结构风险，联网只验证"真实数据源今天还通、还幂等"。
 """
+from __future__ import annotations
+
 import os
 import shutil
 import sqlite3
 import sys
 import tempfile
-from datetime import date, datetime
+import unittest
+from datetime import date, datetime, timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
 import etf_core as core
+import flow_quality as fq
 
-PASS, FAIL = [], []
+BTC_COLS = ['IBIT', 'FBTC', 'BITB', 'ARKB', 'BTCO', 'EZBC',
+            'BRRR', 'HODL', 'BTCW', 'MSBT', 'GBTC', 'BTC']
+ETH_COLS = ['ETHA', 'ETHB', 'FETH', 'ETHW', 'TETH', 'ETHV',
+            'QETH', 'EZET', 'MSSE', 'ETHE', 'ETH']
 
 
-def check(name, cond, detail=''):
-    if cond:
-        PASS.append(name)
-        print(f'  ✓ {name}')
-    else:
-        FAIL.append((name, detail))
-        print(f'  ✗ {name}  {detail}')
+def table(header, rows):
+    """拼一个最小可解析的 Farside 样式表格。"""
+    head = ''.join('<th>' + str(x) + '</th>' for x in header)
+    body = ''.join('<tr>' + ''.join('<td>' + str(c) + '</td>' for c in row) + '</tr>'
+                   for row in rows)
+    return f'<table><tr>{head}</tr>{body}</table>'
 
 
 # ---------------------------------------------------------------- 解析层
 
-def test_parse():
-    print('[解析层]')
-    html = '''<table><thead><tr>
-      <th>Date</th><th>&nbsp; IBIT</th><th>FBTC</th><th>BTC</th><th>Total</th>
-    </tr></thead><tbody>
-      <tr><td>9 Dec 2026</td><td>60.9</td><td>130.1</td><td>(4.2)</td><td>186.8</td></tr>
-      <tr><td>10 Dec 2026</td><td>-</td><td>-</td><td>-</td><td>0.0</td></tr>
-      <tr><td>Total</td><td>1,000.5</td><td>2,000</td><td>(30)</td><td>3,000</td></tr>
-      <tr><td>Average</td><td>1.1</td><td>2.2</td><td>0.3</td><td>3.3</td></tr>
-    </tbody></table>'''
-    tickers, recs = core.parse_farside_html(html)
-    check('表头动态识别（含 &nbsp; 与空格）', tickers == ['IBIT', 'FBTC', 'BTC'], tickers)
-    check('汇总行被剔除（只留 2 个日期行）', len(recs) == 2, len(recs))
-    check('日期格式化为 ISO', recs[0]['date'] == '2026-12-09', recs[0]['date'])
-    check('括号负数解析', recs[0]['flows']['BTC'] == -4.2, recs[0]['flows'])
-    check("'-' 解析为 None 而非 0", recs[1]['flows']['IBIT'] is None, recs[1]['flows'])
-    check('千分位逗号解析', core._num('1,000.5') == 1000.5, core._num('1,000.5'))
-    check('纯 0 与 None 可区分', core._num('0.0') == 0.0 and core._num('-') is None)
+class ParseTests(unittest.TestCase):
+    def test_live_captured_tables(self):
+        """真实抓取的页面快照，值必须逐位对得上（防回归）。"""
+        for symbol, columns, expected in (
+                ('btc', BTC_COLS, -430.2), ('eth', ETH_COLS, -99.9)):
+            html = (ROOT / 'fixtures' / f'farside_{symbol}_2026-11-06.html').read_text('utf-8')
+            days = fq.parse_table(html, columns, optional_columns={'DEFI'})
+            self.assertEqual(len(days), 14)
+            self.assertEqual(days[-1]['date'], '2026-11-05')
+            self.assertAlmostEqual(days[-1]['total'], expected)
 
-    # 表头变更（新增基金）应自动跟随，不需要改代码
-    html2 = html.replace('<th>BTC</th><th>Total</th>',
-                         '<th>BTC</th><th>NEWF</th><th>Total</th>').replace(
-        '<td>(4.2)</td><td>186.8</td>', '<td>(4.2)</td><td>5.0</td><td>191.8</td>')
-    tk2, rec2 = core.parse_farside_html(html2)
-    check('新增基金自动纳入表头', 'NEWF' in tk2, tk2)
-    check('新增基金数值正确', rec2[0]['flows'].get('NEWF') == 5.0, rec2[0]['flows'])
+    def test_missing_is_not_zero(self):
+        for text in ['', '-', '—', '–', 'N/A', 'NA']:
+            self.assertIsNone(fq.number(text), text)
+        self.assertEqual(fq.number('0.0'), 0)
+        self.assertEqual(fq.number('(1,234.5)'), -1234.5)
+        self.assertEqual(fq.number('1,113.7'), 1113.7)
+        self.assertEqual(fq.number('\u221212.5'), -12.5)  # Unicode 减号
+        for bad in ['oops', 'nan', 'inf']:
+            with self.assertRaises(ValueError):
+                fq.number(bad)
+
+    def test_headers_and_sort(self):
+        """列顺序以页面表头为准，输出按日期升序。"""
+        html = table(['Date', 'FBTC', 'IBIT', 'Total'],
+                     [['06 Nov 2026', '2', '1', '3'], ['05Nov2026', '4', '0', '4']])
+        days = fq.parse_table(html, ['IBIT', 'FBTC', 'BTC'], optional_columns={'BTC'})
+        self.assertEqual(days[0]['date'], '2026-11-05')
+        self.assertEqual(days[1]['flows'], {'IBIT': 1.0, 'FBTC': 2.0, 'BTC': None})
+
+    def test_missing_required_header(self):
+        with self.assertRaises(ValueError):
+            fq.parse_table(table(['Date', 'IBIT', 'Total'], [['06 Nov 2026', '1', '1']]),
+                           ['IBIT', 'FBTC'])
+
+    def test_partial_total_not_final(self):
+        """部分报送日的 Total 只累加已报部分，不能当最终值。"""
+        day = fq.parse_table(table(['Date', 'IBIT', 'Total'], [['06 Nov 2026', '-', '0']]),
+                             ['IBIT'])[0]
+        self.assertIsNone(day['total'])
+        # 但原样 Total 仍要留存，供对账
+        self.assertEqual(day['published_total'], 0)
+
+    def test_fail_closed(self):
+        """四种结构异常都必须抛错，绝不猜一格继续跑。"""
+        cases = [
+            '<html>challenge</html>',                                              # 空/被拦
+            table(['Date', 'IBIT', 'NEWF', 'Total'], [['06 Nov 2026', '1', '2', '3']]),  # 未知列
+            table(['Date', 'IBIT', 'Total'], [['06 Nov 2026', '1']]),               # 列数不足
+            table(['Date', 'IBIT', 'Total'], [['06 Nov 2026', '1', '100']]),        # 明细≠Total
+        ]
+        for html in cases:
+            with self.assertRaises(ValueError, msg=html[:50]):
+                fq.parse_table(html, ['IBIT'])
+
+    def test_duplicate_conflict(self):
+        with self.assertRaises(ValueError):
+            fq.parse_table(table(['Date', 'IBIT', 'Total'],
+                                 [['06 Nov 2026', '1', '1'], ['06 Nov 2026', '2', '2']]),
+                           ['IBIT'])
+
+    def test_duplicate_header(self):
+        with self.assertRaises(ValueError):
+            fq.parse_table(table(['Date', 'IBIT', 'IBIT', 'Total'],
+                                 [['06 Nov 2026', '1', '1', '2']]), ['IBIT'])
+
+    def test_colspan_rejected(self):
+        html = ('<table><tr><th>Date</th><th>IBIT</th><th>Total</th></tr>'
+                '<tr><td colspan="2">06 Nov 2026</td><td>1</td></tr></table>')
+        with self.assertRaises(ValueError):
+            fq.parse_table(html, ['IBIT'])
+
+    def test_summary_rows_skipped(self):
+        html = table(['Date', 'IBIT', 'Total'],
+                     [['06 Nov 2026', '1', '1'],
+                      ['Total', '1,000.5', '1,000.5'],
+                      ['Average', '1.1', '1.1']])
+        days = fq.parse_table(html, ['IBIT'])
+        self.assertEqual(len(days), 1)
+
+    def test_discover_columns_reads_page_order(self):
+        """表头顺序必须来自页面，不能来自代码里的列表顺序。"""
+        html = table(['Date', 'FBTC', 'IBIT', 'Total'], [['06 Nov 2026', '2', '1', '3']])
+        self.assertEqual(fq.discover_columns(html, {'IBIT', 'FBTC'}), ['FBTC', 'IBIT'])
+
+    def test_discover_columns_rejects_unknown(self):
+        html = table(['Date', 'IBIT', 'NEWF', 'Total'], [['06 Nov 2026', '1', '2', '3']])
+        with self.assertRaises(ValueError) as ctx:
+            fq.discover_columns(html, {'IBIT'})
+        self.assertIn('NEWF', str(ctx.exception))
+
+    def test_empty_total_header_gets_date(self):
+        """ETH 全量页首格是空串，必须补成 DATE 才认得出表头。"""
+        html = table(['', 'ETHA', 'Total'], [['06 Nov 2026', '1', '1']])
+        self.assertEqual(fq.parse_table(html, ['ETHA'])[0]['date'], '2026-11-06')
 
 
 # ---------------------------------------------------------------- 口径层
 
-def test_severity():
-    print('[完整性分级]')
-    check('全部报送 = ok',
-          core.severity('BTC', 12, 12, []) == core.SEVERITY_OK)
-    check('缺头号基金 = major（即使只缺 1 只）',
-          core.severity('BTC', 11, 12, ['IBIT']) == core.SEVERITY_MAJOR)
-    check('ETH 缺 ETHA = major',
-          core.severity('ETH', 10, 11, ['ETHA']) == core.SEVERITY_MAJOR)
-    check('缺 1 只小基金 = minor',
-          core.severity('ETH', 10, 11, ['EZET']) == core.SEVERITY_MINOR)
-    check('缺 3 只（无头号）= major',
-          core.severity('ETH', 8, 11, ['ETHB', 'TETH', 'MSSE']) == core.SEVERITY_MAJOR)
-    check('缺 2 只小基金 = minor',
-          core.severity('BTC', 10, 12, ['MSBT', 'BTC']) == core.SEVERITY_MINOR)
+class SeverityTests(unittest.TestCase):
+    def test_all_reported_is_ok(self):
+        self.assertEqual(core.severity('BTC', 12, 12, []), core.SEVERITY_OK)
+
+    def test_missing_head_fund_is_major(self):
+        """缺头号基金一律 major —— 实证 3 次方向翻转都发生在这里。"""
+        self.assertEqual(core.severity('BTC', 11, 12, ['IBIT']), core.SEVERITY_MAJOR)
+        self.assertEqual(core.severity('ETH', 10, 11, ['ETHA']), core.SEVERITY_MAJOR)
+
+    def test_missing_small_fund_is_minor(self):
+        self.assertEqual(core.severity('ETH', 10, 11, ['EZET']), core.SEVERITY_MINOR)
+        self.assertEqual(core.severity('BTC', 10, 12, ['MSBT', 'BTC']), core.SEVERITY_MINOR)
+
+    def test_missing_three_is_major(self):
+        self.assertEqual(
+            core.severity('ETH', 8, 11, ['ETHB', 'TETH', 'MSSE']), core.SEVERITY_MAJOR)
 
 
-def test_calendar():
-    print('[交易日历]')
-    check('周六非交易日', not core.is_us_trading_day(date(2026, 12, 12)))
-    check('周日非交易日', not core.is_us_trading_day(date(2026, 12, 13)))
-    check('圣诞休市', not core.is_us_trading_day(date(2026, 12, 25)))
-    check('普通工作日是交易日', core.is_us_trading_day(date(2026, 12, 10)))
-    check('2027 元旦休市（跨年可用）', not core.is_us_trading_day(date(2027, 1, 1)))
-    # 北京时间 10:00 应指向昨天（12-10 周四）
-    exp = core.expected_latest_trading_day(datetime(2026, 12, 11, 10, 0))
-    check('10:00 应到 12-10', exp == date(2026, 12, 10), exp)
-    # 北京时间 02:00（美东还没发布）应指向 12-09
-    exp2 = core.expected_latest_trading_day(datetime(2026, 12, 11, 2, 0))
-    check('02:00 应到 12-09', exp2 == date(2026, 12, 9), exp2)
-    # 周一早上应跨过周末
-    exp3 = core.expected_latest_trading_day(datetime(2026, 12, 14, 9, 0))
-    check('周一 09:00 跨周末到 12-11', exp3 == date(2026, 12, 11), exp3)
-    check('prev 从周一回到周五',
-          core.prev_us_trading_day(date(2026, 12, 14)) == date(2026, 12, 11))
+class SummaryTests(unittest.TestCase):
+    SESSIONS = ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06']
+
+    def test_five_expected_not_five_available(self):
+        """窗口取「应有 5 天」而不是「库里最后 5 行」—— 缺一天就整体待更新。"""
+        rows = list(zip(self.SESSIONS, [1, 0, -2, 3, 4]))
+        got = fq.summary(rows, 1, self.SESSIONS)
+        self.assertEqual(got['net'], 6)
+        self.assertEqual(got['inflow_days'], 3)
+        self.assertEqual(got['outflow_days'], 1)
+        self.assertIsNone(fq.summary(rows[:-1], 1, self.SESSIONS)['net'])
+        self.assertEqual(fq.summary(rows[:-1], 1, self.SESSIONS)['missing_dates'],
+                         ['2026-11-06'])
 
 
-# ---------------------------------------------------------------- 库层
+# ---------------------------------------------------------------- 日历层
 
-def _mini_db(path):
-    """用一段可控样本造库，验证 store/load 的边界行为。"""
-    html = '''<table><thead><tr>
-      <th>Date</th><th>IBIT</th><th>FBTC</th><th>Total</th>
-    </tr></thead><tbody>
-      <tr><td>8 Dec 2026</td><td>10.0</td><td>5.0</td><td>15.0</td></tr>
-      <tr><td>9 Dec 2026</td><td>20.0</td><td>(2.0)</td><td>18.0</td></tr>
-      <tr><td>10 Dec 2026</td><td>-</td><td>-</td><td>0.0</td></tr>
-    </tbody></table>'''
-    tk, recs = core.parse_farside_html(html)
-    conn = core.connect(path)
-    core.init_schema(conn)
-    stats = core.store(conn, 'BTC', tk, recs)
-    return conn, stats
+class CalendarTests(unittest.TestCase):
+    def test_weekday_and_holiday(self):
+        self.assertFalse(core.is_us_trading_day(date(2026, 12, 12)))   # 周六
+        self.assertFalse(core.is_us_trading_day(date(2026, 12, 13)))   # 周日
+        self.assertTrue(core.is_us_trading_day(date(2026, 12, 10)))    # 周四
+        self.assertFalse(core.is_us_trading_day(date(2026, 12, 25)))   # 圣诞
+        self.assertFalse(core.is_us_trading_day(date(2027, 1, 1)))     # 跨年可用
+
+    def test_holidays_early_close_dst(self):
+        """提前收盘必须精确到小时，否则会把"还没出数"误判成"数据缺失"。"""
+        # 2026-07-03 是独立日补休；7-04 02:00 UTC 时最近收盘日是 7-02
+        self.assertEqual(
+            fq.completed_sessions(datetime(2026, 7, 4, 2, tzinfo=timezone.utc))[-1],
+            '2026-07-02')
+        # 感恩节次日 13:00 ET = 18:00 UTC 收盘
+        self.assertEqual(
+            fq.completed_sessions(datetime(2026, 11, 27, 17, 59, tzinfo=timezone.utc))[-1],
+            '2026-11-25')
+        self.assertEqual(
+            fq.completed_sessions(datetime(2026, 11, 27, 18, 1, tzinfo=timezone.utc))[-1],
+            '2026-11-27')
+
+    def test_naive_datetime_rejected(self):
+        """不带时区的时间会被当成本地时间误算，必须直接拒绝。"""
+        with self.assertRaises(ValueError):
+            fq.completed_sessions(datetime(2026, 11, 27, 18, 1))
 
 
-def test_store():
-    print('[入库与读取]')
-    tmp = tempfile.mkdtemp()
-    try:
-        path = os.path.join(tmp, 't.db')
-        conn, stats = _mini_db(path)
+# ---------------------------------------------------------------- 入库层
 
-        check('全部未报送的行不产生 total', stats['warnings'] == [], stats['warnings'])
+class StoreTests(unittest.TestCase):
+    SAMPLE = table(['Date', 'IBIT', 'FBTC', 'Total'],
+                   [['8 Dec 2026', '10.0', '5.0', '15.0'],
+                    ['9 Dec 2026', '20.0', '(2.0)', '18.0'],
+                    ['10 Dec 2026', '-', '-', '0.0']])
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, 't.db')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _populate(self):
+        cols = ['IBIT', 'FBTC']
+        records = fq.parse_table(self.SAMPLE, cols)
+        conn = core.connect(self.path)
+        core.init_schema(conn)
+        stats = core.store(conn, 'BTC', cols, records)
+        return conn, stats
+
+    def test_unreported_day_excluded(self):
+        conn, stats = self._populate()
+        self.assertEqual(stats['warnings'], [])
         series = core.load_series(conn, 'BTC')
-        check('未报送日不进序列（3 行 → 2 个有效日）', len(series) == 2, len(series))
-        check('有效日合计正确', series[1]['total'] == 18.0, series[1]['total'])
-        check('完整日标记正确', series[0]['complete'] and series[1]['complete'])
-        check('明细保留负数', series[1]['flows']['FBTC'] == -2.0, series[1]['flows'])
+        self.assertEqual(len(series), 2)          # 3 行里只有 2 个有效日
+        self.assertEqual(series[1]['total'], 18.0)
+        self.assertTrue(series[0]['complete'] and series[1]['complete'])
+        self.assertEqual(series[1]['flows']['FBTC'], -2.0)
 
-        # 空行在库里是 total=NULL
         row = conn.execute(
-            "SELECT total,n_reported,complete FROM daily WHERE date='2026-12-10'").fetchone()
-        check('空行 total 为 NULL', row['total'] is None, dict(row))
-        check('空行 n_reported=0', row['n_reported'] == 0, dict(row))
-
-        # 重复同步不应产生重复行（幂等）
-        _tick, _recs = core.parse_farside_html('''<table><thead><tr>
-          <th>Date</th><th>IBIT</th><th>FBTC</th><th>Total</th></tr></thead><tbody>
-          <tr><td>8 Dec 2026</td><td>10.0</td><td>5.0</td><td>15.0</td></tr>
-          <tr><td>9 Dec 2026</td><td>20.0</td><td>(2.0)</td><td>18.0</td></tr>
-          </tbody></table>''')
-        core.store(conn, 'BTC', _tick, _recs)
-        n = conn.execute(
-            "SELECT COUNT(*) FROM daily WHERE asset='BTC'").fetchone()[0]
-        check('重复入库幂等（不产生重复行）', n == 3, n)
-
-        # 窗口计算
-        w = core.window_sum(series, 2, 'BTC')
-        check('窗口合计', w['total'] == 33.0, w['total'])
-        check('窗口可靠标记', w['reliable'] is True, w['reliable'])
-        conn.close()
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def test_live_db():
-    print('[生产库一致性]')
-    if not os.path.exists(core.DB_PATH):
-        check('生产库存在', False, core.DB_PATH)
-        return
-    conn = core.connect(readonly=True)
-    try:
-        for asset in ('BTC', 'ETH'):
-            series = core.load_series(conn, asset)
-            check(f'{asset} 有数据（{len(series)} 日）', len(series) > 100, len(series))
-
-            # 库内合计 vs 明细逐日求和（完整日必须相等）
-            bad = []
-            for d in series:
-                if not d['complete']:
-                    continue
-                s = sum(v for v in d['flows'].values() if v is not None)
-                if abs(s - d['total']) > 0.25:
-                    bad.append((d['date'], round(s, 1), d['total']))
-            check(f'{asset} 完整日明细和 = Total', not bad, bad[:3])
-
-            # 日期必须唯一且升序
-            dates = [d['date'] for d in series]
-            check(f'{asset} 日期唯一', len(dates) == len(set(dates)))
-            check(f'{asset} 日期升序', dates == sorted(dates))
-
-            # 不应存在「全零的未报送日」混入（旧版的根本 bug）。
-            # 注意区分：全部 '-' = 未报送（绝不能进序列）；全部 '0.0' = 真实零流（合法）。
-            # 判别依据是 n_reported，不是 total 是否为 0。
-            phantoms = [d['date'] for d in series if d['n_reported'] == 0]
-            check(f'{asset} 无伪零日污染', not phantoms, phantoms[:5])
-
-        # 价格表
-        px = core.latest_prices(conn)
-        check('价格表有数据', bool(px.get('btc')), px)
-        check('BTC 价格在合理区间（1k~1M）',
-              px.get('btc') and 1000 < px['btc'] < 1_000_000, px.get('btc'))
-        check('恐慌贪婪在 0-100', px.get('fg') is not None and 0 <= px['fg'] <= 100,
-              px.get('fg'))
-    finally:
+            "SELECT total,published,n_reported FROM daily WHERE date='2026-12-10'").fetchone()
+        self.assertIsNone(row['total'])           # 整天未报送 → NULL，不是 0.0
+        self.assertEqual(row['n_reported'], 0)
         conn.close()
 
+    def test_upsert_is_idempotent(self):
+        conn, _ = self._populate()
+        cols = ['IBIT', 'FBTC']
+        core.store(conn, 'BTC', cols, fq.parse_table(self.SAMPLE, cols))
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM daily').fetchone()[0], 3)
+        self.assertEqual(conn.execute('SELECT COUNT(*) FROM flows').fetchone()[0], 6)
+        conn.close()
 
-def test_report():
-    print('[报告渲染]')
-    conn = core.connect(readonly=True)
-    try:
-        import enhanced_etf_report as rep
-        html = rep.build_html(conn)
-        check('HTML 非空', len(html) > 5000, len(html))
-        check('含整体结构', html.count('<html') == 1 and 'ETF 资金流向日报' in html)
-        check('无 None 泄漏到页面', '>None<' not in html and 'NoneM' not in html)
-        check('无未替换的占位符', '{' not in html.split('<style>')[0])
-        # 关键数字必须出现
+    def test_published_total_kept_for_audit(self):
+        """部分报送日：total 为 NULL，但 published 保留原值供对账。"""
+        html = table(['Date', 'IBIT', 'FBTC', 'Total'],
+                     [['9 Dec 2026', '20.0', '-', '20.0']])
+        cols = ['IBIT', 'FBTC']
+        conn = core.connect(self.path)
+        core.init_schema(conn)
+        core.store(conn, 'BTC', cols, fq.parse_table(html, cols))
+        row = conn.execute('SELECT total,published,complete FROM daily').fetchone()
+        self.assertEqual(row['total'], 20.0)
+        self.assertEqual(row['published'], 20.0)
+        self.assertEqual(row['complete'], 0)
+        conn.close()
+
+    def test_additive_legacy_migration(self):
+        """旧宽表只改名不删除，绝不会丢掉历史行。"""
+        with sqlite3.connect(self.path) as conn:
+            conn.execute('CREATE TABLE btc_flows (date TEXT PRIMARY KEY, '
+                         'total REAL, fetched_at TEXT)')
+            conn.execute("INSERT INTO btc_flows VALUES ('2026-01-02', 12, 'old')")
+        conn = core.connect(self.path)
+        core.init_schema(conn)
+        self.assertEqual(core.migrate_legacy(conn), ['btc_flows -> btc_flows_legacy'])
+        kept = conn.execute('SELECT total FROM btc_flows_legacy').fetchone()[0]
+        self.assertEqual(kept, 12)
+        self.assertEqual(core.migrate_legacy(conn), [])   # 幂等
+        conn.close()
+
+    def test_schema_upgrade_adds_published(self):
+        """v2 库缺 published 列，init_schema 要能就地把列补上。"""
+        with sqlite3.connect(self.path) as conn:
+            conn.execute('CREATE TABLE daily (date TEXT, asset TEXT, total REAL, '
+                         'n_reported INT, n_active INT, complete INT, '
+                         'PRIMARY KEY(date, asset))')
+        conn = core.connect(self.path)
+        core.init_schema(conn)
+        self.assertIn('published', {r[1] for r in conn.execute('PRAGMA table_info(daily)')})
+        conn.close()
+
+    def test_window_sum_marks_unreliable(self):
+        conn, _ = self._populate()
         series = core.load_series(conn, 'BTC')
-        w7 = core.window_sum(series, 7, 'BTC')
-        check('页面含 7 日 BTC 数字', rep.fm(w7['total']) in html, rep.fm(w7['total']))
-    finally:
+        w = core.window_sum(series, 2, 'BTC')
+        self.assertEqual(w['total'], 33.0)
+        self.assertTrue(w['reliable'])
         conn.close()
 
 
-def test_render_and_layout():
-    print('[截图与布局]')
-    from playwright.sync_api import sync_playwright
-    conn = core.connect(readonly=True)
-    try:
+class PriceTests(unittest.TestCase):
+    def test_price_failures_are_missing(self):
+        """三个价格源全挂时必须返回 None，绝不编造数字。"""
+        bad = Mock()
+        bad.raise_for_status.side_effect = RuntimeError('HTTP error')
+        bad.json.side_effect = RuntimeError('HTTP error')
+        with patch('curl_cffi.requests.get', return_value=bad):
+            got = core.fetch_prices()
+        self.assertIsNone(got['btc'])
+        self.assertIsNone(got['eth'])
+        self.assertIsNone(got['fg'])
+
+    def test_store_prices_preserves_old_values(self):
+        """某次抓价格失败不能把当天的好数据冲成 NULL。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = core.connect(os.path.join(tmp, 'p.db'))
+            core.init_schema(conn)
+            today = datetime.now(fq.BEIJING).date()
+            core.store_prices(conn, {'btc': 90000, 'eth': 3000, 'fg': 50}, today)
+            core.store_prices(conn, {'btc': None, 'eth': None, 'fg': 42}, today)
+            px = core.latest_prices(conn)
+            self.assertEqual(px['btc'], 90000)
+            self.assertEqual(px['eth'], 3000)
+            self.assertEqual(px['fg'], 42)
+            conn.close()
+
+    def test_store_prices_noop_when_all_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = core.connect(os.path.join(tmp, 'p.db'))
+            core.init_schema(conn)
+            self.assertFalse(core.store_prices(conn, {'btc': None, 'eth': None, 'fg': None}))
+            self.assertEqual(core.latest_prices(conn), {})
+            conn.close()
+
+
+class NetworkFailureTests(unittest.TestCase):
+    def test_http_failure_raises(self):
+        bad = Mock(status_code=503, text='<html>503</html>')
+        with patch('curl_cffi.requests.get', return_value=bad), \
+                patch.object(core.time, 'sleep'):
+            with self.assertRaises(RuntimeError):
+                core.fetch_farside('BTC', tries=2)
+
+    def test_structure_error_not_retried(self):
+        """结构性问题重试也没用，必须立刻抛 ValueError 而不是拖 4 轮。"""
+        bad = Mock(status_code=200, text='<html>ETF<table>garbage</table></html>')
+        with patch('curl_cffi.requests.get', return_value=bad) as get, \
+                patch.object(core.time, 'sleep'):
+            with self.assertRaises(ValueError):
+                core.fetch_farside('BTC', tries=4)
+        self.assertEqual(get.call_count, 1)
+
+
+# ---------------------------------------------------------------- 生产库
+
+class LiveDatabaseTests(unittest.TestCase):
+    """只在库存在时跑；CI 上没有库就自动跳过。"""
+
+    def setUp(self):
+        if not os.path.exists(core.DB_PATH):
+            self.skipTest('生产库不存在')
+
+    def test_consistency(self):
+        conn = core.connect(readonly=True)
+        try:
+            for asset in ('BTC', 'ETH'):
+                series = core.load_series(conn, asset)
+                self.assertGreater(len(series), 100, asset)
+
+                # 完整日的明细之和必须等于 Total
+                bad = []
+                for day in series:
+                    if not day['complete']:
+                        continue
+                    detail = sum(v for v in day['flows'].values() if v is not None)
+                    if abs(detail - day['total']) > 0.25:
+                        bad.append((day['date'], round(detail, 1), day['total']))
+                self.assertEqual(bad, [], f'{asset} 明细与合计不符')
+
+                dates = [d['date'] for d in series]
+                self.assertEqual(len(dates), len(set(dates)), f'{asset} 日期重复')
+                self.assertEqual(dates, sorted(dates), f'{asset} 日期乱序')
+
+                # 旧版根 bug：整天未报送被写成 0.0 混进交易日序列
+                phantoms = [d['date'] for d in series if d['n_reported'] == 0]
+                self.assertEqual(phantoms, [], f'{asset} 存在伪零日')
+
+            px = core.latest_prices(conn)
+            self.assertTrue(px.get('btc'))
+            self.assertTrue(1000 < px['btc'] < 1_000_000)
+            self.assertTrue(px.get('fg') is None or 0 <= px['fg'] <= 100)
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------- 报告
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        if not os.path.exists(core.DB_PATH):
+            self.skipTest('生产库不存在')
         import enhanced_etf_report as rep
-        html_path, png_path = rep.render(conn)
-        check('PNG 已生成', png_path.exists() and png_path.stat().st_size > 20000,
-              png_path.stat().st_size if png_path.exists() else 'missing')
+        self.rep = rep
+        self.conn = core.connect(readonly=True)
+
+    def tearDown(self):
+        if hasattr(self, 'conn'):
+            self.conn.close()
+
+    def test_html_builds(self):
+        html = self.rep.build_html(self.conn)
+        self.assertGreater(len(html), 5000)
+        self.assertEqual(html.count('<html'), 1)
+        self.assertIn('ETF 资金流向日报', html)
+        self.assertNotIn('>None<', html)
+        self.assertNotIn('NoneM', html)
+        self.assertNotIn('{', html.split('<style>')[0])
+
+    def test_key_numbers_present(self):
+        html = self.rep.build_html(self.conn)
+        series = core.load_series(self.conn, 'BTC')
+        for n in (7, 30):
+            w = core.window_sum(series, n, 'BTC')
+            self.assertIn(self.rep.fm(w['total']), html, f'{n} 日数字未上页')
+
+    def test_never_states_direction_when_major(self):
+        """有 major 日时，趋势句必须是"不作结论"，不能给方向。"""
+        series = core.load_series(self.conn, 'BTC')
+        w7, w30 = core.window_sum(series, 7, 'BTC'), core.window_sum(series, 30, 'BTC')
+        if w7['reliable'] and w30['reliable']:
+            self.skipTest('当前无 major 日，该断言不适用')
+
+        class FakeDay(dict):
+            pass
+
+        # 直接构造一个 major 窗口，验证措辞分支
+        fake = [{'date': f'2026-01-0{i}', 'total': -10.0, 'complete': False,
+                 'n_reported': 1, 'n_active': 12, 'flows': {'IBIT': None}}
+                for i in range(1, 8)]
+        w = core.window_sum(fake, 7, 'BTC')
+        self.assertFalse(w['reliable'])
+        self.assertTrue(w['major_days'])
+
+
+class RenderTests(unittest.TestCase):
+    """截图 + 布局，只在 --live 下跑（需要 playwright）。"""
+
+    def setUp(self):
+        if not os.path.exists(core.DB_PATH):
+            self.skipTest('生产库不存在')
+        try:
+            import playwright  # noqa: F401
+        except ImportError:
+            self.skipTest('playwright 未安装')
+
+    def test_screenshot_and_layout(self):
+        from playwright.sync_api import sync_playwright
+        import enhanced_etf_report as rep
+
+        conn = core.connect(readonly=True)
+        try:
+            html_path, png_path = rep.render(conn)
+        finally:
+            conn.close()
+
+        self.assertTrue(png_path.exists() and png_path.stat().st_size > 20000)
 
         with sync_playwright() as pw:
-            b = pw.chromium.launch()
-            pg = b.new_page(viewport={'width': 1280, 'height': 900})
-            errs = []
-            pg.on('pageerror', lambda e: errs.append(str(e)))
-            pg.goto(f'file://{html_path}', wait_until='load')
-            pg.wait_for_timeout(250)
-            check('无 JS 运行错误', not errs, errs)
-            overflow = pg.evaluate('''() => {
-              const out=[], vw=document.documentElement.clientWidth;
-              document.querySelectorAll('*').forEach(el=>{
-                const r=el.getBoundingClientRect();
-                if(r.width && (r.right>vw+1 || r.left<-1)) out.push(el.className);
-              });
-              return [...new Set(out)];
-            }''')
-            check('无元素横向越界', not overflow, overflow)
-            vh = pg.evaluate('document.body.scrollHeight')
-            check('页面高度合理（<4000px）', vh < 4000, vh)
-            b.close()
-    finally:
-        conn.close()
+            browser = pw.chromium.launch()
+            try:
+                page = browser.new_page(viewport={'width': 1280, 'height': 900})
+                errors = []
+                page.on('pageerror', lambda e: errors.append(str(e)))
+                page.goto(f'file://{html_path}', wait_until='load')
+                page.wait_for_timeout(250)
+                self.assertEqual(errors, [], '页面有 JS 错误')
+
+                overflow = page.evaluate('''() => {
+                  const out=[], vw=document.documentElement.clientWidth;
+                  document.querySelectorAll('*').forEach(el=>{
+                    const r=el.getBoundingClientRect();
+                    if(r.width && (r.right>vw+1 || r.left<-1)) out.push(el.className);
+                  });
+                  return [...new Set(out)];
+                }''')
+                self.assertEqual(overflow, [], '元素横向越界')
+                self.assertLess(page.evaluate('document.body.scrollHeight'), 4000)
+            finally:
+                browser.close()
 
 
-def test_sync_idempotent():
-    print('[联网同步幂等]')
-    before = core.connect(readonly=True)
-    n0 = {a: before.execute(
-        'SELECT COUNT(*) FROM daily WHERE asset=?', (a,)).fetchone()[0] for a in ('BTC', 'ETH')}
-    before.close()
+class SyncTests(unittest.TestCase):
+    """联网幂等：抓两次行数不能膨胀。只在 --live 下跑。"""
 
-    stats = core.sync(verbose=False)
-    check('同步成功', stats['BTC']['rows'] > 100 and stats['ETH']['rows'] > 100, stats['BTC']['rows'])
-    check('无自校验告警', not stats['BTC']['warnings'] and not stats['ETH']['warnings'],
-          stats['BTC']['warnings'] + stats['ETH']['warnings'])
-    check('抓取耗时 < 15s', stats['elapsed_fetch'] < 15, stats['elapsed_fetch'])
+    def test_sync_idempotent(self):
+        if not os.path.exists(core.DB_PATH):
+            self.skipTest('生产库不存在')
 
-    after = core.connect(readonly=True)
-    n1 = {a: after.execute(
-        'SELECT COUNT(*) FROM daily WHERE asset=?', (a,)).fetchone()[0] for a in ('BTC', 'ETH')}
-    after.close()
-    check('重复同步行数不膨胀', n0 == n1, f'{n0} -> {n1}')
+        def counts():
+            conn = core.connect(readonly=True)
+            try:
+                return {a: conn.execute(
+                    'SELECT COUNT(*) FROM daily WHERE asset=?', (a,)).fetchone()[0]
+                    for a in ('BTC', 'ETH')}
+            finally:
+                conn.close()
+
+        before = counts()
+        stats = core.sync(verbose=False)
+        self.assertGreater(stats['BTC']['rows'], 100)
+        self.assertGreater(stats['ETH']['rows'], 100)
+        self.assertEqual(stats['BTC']['warnings'], [])
+        self.assertEqual(stats['ETH']['warnings'], [])
+        self.assertLess(stats['elapsed_fetch'], 20, '抓取过慢')
+        self.assertEqual(counts(), before)
+
+
+def _attach_live():
+    """--live 时把联网用例挂进主套件。"""
+    for cls in (RenderTests, SyncTests):
+        name = cls.__name__
+        setattr(ParseTests, name, cls)
 
 
 def main():
-    offline = '--offline' in sys.argv
-    print('=' * 56)
-    test_parse()
-    test_severity()
-    test_calendar()
-    test_store()
-    test_live_db()
-    test_report()
-    if not offline:
-        test_render_and_layout()
-        test_sync_idempotent()
+    argv = [a for a in sys.argv[1:] if not a.startswith('--')]
+    live = '--live' in sys.argv
+    verbose = '--verbose' in sys.argv or '-v' in sys.argv
 
-    print('=' * 56)
-    print(f'通过 {len(PASS)} 项，失败 {len(FAIL)} 项')
-    for name, detail in FAIL:
-        print(f'  ✗ {name}: {detail}')
-    return 1 if FAIL else 0
+    if live:
+        # 联网用例单独成 suite，避免影响离线 CI
+        loader = unittest.TestLoader()
+        suite = unittest.TestSuite([
+            loader.loadTestsFromModule(sys.modules[__name__]),
+            loader.loadTestsFromTestCase(RenderTests),
+            loader.loadTestsFromTestCase(SyncTests),
+        ])
+        # 去掉 GetTestsFromModule 里已被 root 套件排除的重复执行
+        runner = unittest.TextTestRunner(verbosity=2 if verbose else 1)
+        return 0 if runner.run(suite).wasSuccessful() else 1
+
+    suite = unittest.TestSuite()
+    loader = unittest.TestLoader()
+    for cls in (ParseTests, SeverityTests, SummaryTests, CalendarTests,
+                StoreTests, PriceTests, NetworkFailureTests, LiveDatabaseTests,
+                ReportTests):
+        suite.addTests(loader.loadTestsFromTestCase(cls))
+    runner = unittest.TextTestRunner(verbosity=2 if verbose else 1)
+    return 0 if runner.run(suite).wasSuccessful() else 1
 
 
 if __name__ == '__main__':

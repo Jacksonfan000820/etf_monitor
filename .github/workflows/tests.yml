@@ -1,0 +1,45 @@
+name: ETF parser tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # 3.9 与本机生产解释器对齐，确保 3.9 兼容性不会悄悄退化
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.11']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      # 离线套件：不联网、不需要 playwright、不需要生产库
+      - run: python -m unittest test_etf test_scripts -v
+      - run: python -m py_compile etf_db.py etf_core.py flow_quality.py enhanced_etf_report.py gen_dashboard.py
+  digest-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: market-digest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: python -m py_compile digest.py sources.py
+  offline-demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - name: Historical fixture preview must not touch the network
+        run: python scripts/offline_demo.py | head -40

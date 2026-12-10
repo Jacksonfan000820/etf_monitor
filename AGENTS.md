@@ -12,36 +12,55 @@
 
 ---
 
-# 比特币 ETF 资金流向监控
+# Repository development guide
 
-## 架构（v3，2026-12-11 重构）
+Read README.md and market-digest/AGENTS.md before changes. Preserve the root ETF database,
+reports, fixtures, CLI and tests. The digest is independent in `market-digest/`; do not
+silently replace it.
+
+## 架构（v3，2026-12-11 重构 + 远端合并）
 
 ```
 etf_core.py               核心数据层：抓取/解析/入库/口径。唯一真相源
-  ├── etf_db.py            抓数入口（--fetch / --report / --json）
+flow_quality.py           Farside 严格解析 + NYSE 真实交易日历。唯一实现
+  ├── etf_db.py            统一入口（--fetch / --report / --json）
   ├── enhanced_etf_report.py   日报 HTML + 截图
   ├── gen_dashboard.py         长期趋势看板
   ├── etf_health_check.py     每日 10:30 巡检
   └── etf_completion_check.py 每日 17:00 补全复核
-test_etf.py               自测（60 项，--offline 可离线跑）
+test_etf.py               自测（36 项离线 + 4 项联网）
+test_scripts.py           维护脚本与离线边界测试
+fixtures/                 历史源表回归样本
+market-digest/            独立日报模块（ETF 摘要 + RSS + 公告证据 → 可选飞书）
+scripts/check.py          两套测试与编译统一入口
+scripts/offline_demo.py   不联网的历史样本预览
+docs/                     架构 / 运维 / 贡献 / 安全
 _archive/                 已废弃的旧宽表脚本，仅备查
 ```
 
-> ⚠️ **必须用 `/usr/bin/python3`**（playwright / curl_cffi 只装在 macOS 系统 Python 3.9）。
-> ⚠️ **配色语义（主人指定）**：绿 = 流入，红 = 流出。BTC 深色 / ETH 浅色。
+> ⚠️ **必须用 `/usr/bin/python3`**（playwright / curl_cffi / exchange_calendars 只装在
+> macOS 系统 Python 3.9.6）。⚠️ **配色语义（主人指定）**：绿 = 流入，红 = 流出。
+> BTC 深色 / ETH 浅色。
+
+> ⚠️ **不要引入 `pandas_market_calendars`**：4.4+ 要求 Python ≥3.10，会让本机 3.9 直接
+> `TypeError: unsupported operand type(s) for |`。日历统一走 `exchange_calendars`
+> （market-digest 本来就在用它）。
 
 ## 数据库（v3 长表，替代旧宽表）
 
 ```
-flows(date, asset, ticker, flow)   -- NULL = 未报送，0.0 = 真实零流
-daily(date, asset, total, n_reported, n_active, complete)
+flows(date, asset, ticker, flow)        -- NULL = 未报送，0.0 = 真实零流
+daily(date, asset, total, published, n_reported, n_active, complete)
 prices(date, btc_price, eth_price, fear_greed, fetched_at)
 fetch_log(ts, asset, rows, latest, warnings)
 ```
 
-旧 `btc_flows` / `eth_flows` 已改名 `*_legacy`。**废弃原因**：按列位置硬编码 ticker，
-Farside 调表头后同一列在不同日期代表不同基金（`GBTC` 列 2024 年是 GBTC、2026 年是 BITB），
-无法在读取时还原。新版每次从 `<thead>` 动态读表头，增删基金免维护。
+旧 `btc_flows` / `eth_flows` 已改名 `*_legacy`（不删除）。**废弃原因**：按列位置硬编码
+ticker，Farside 调表头后同一列在不同日期代表不同基金（`GBTC` 列 2024 年是 GBTC、2026 年
+是 BITB），无法在读取时还原。
+
+`total` 只在全部已上市基金都报送时才给值；`published` 保留 Farside 原样 Total
+（哪怕只是部分合计）供对账。
 
 ## 数据源（本机实测）
 
@@ -57,18 +76,30 @@ Farside 调表头后同一列在不同日期代表不同基金（`GBTC` 列 2024
 
 ```bash
 cd /Users/a1/Documents/ai+探索/ETF监控
-/usr/bin/python3 etf_db.py            # 抓数 + 入库 + 出图（约 2.4s）
-/usr/bin/python3 etf_db.py --fetch    # 只入库
-/usr/bin/python3 enhanced_etf_report.py  # 只出图
-/usr/bin/python3 gen_dashboard.py     # 趋势看板
-/usr/bin/python3 test_etf.py          # 自测
+/usr/bin/python3 etf_db.py              # 抓数 + 入库 + 出图（约 2.4s）
+/usr/bin/python3 etf_db.py --fetch      # 只入库
+/usr/bin/python3 etf_db.py --report     # 只出图（不联网）
+/usr/bin/python3 gen_dashboard.py       # 趋势看板
+/usr/bin/python3 test_etf.py            # 36 项离线自测
+/usr/bin/python3 test_etf.py --live     # 追加联网 + 截图
 ```
+
+两套测试（按目录分开跑）：
+
+- 根目录：`/usr/bin/python3 -m unittest -v test_etf test_scripts`
+- `market-digest/`：`python -m unittest discover -s tests -v`
+- 统一入口：`python scripts/check.py`（缺测试依赖时明确失败，不假装跳过）
+
+`ETF_DB_PATH` 可覆盖库路径（测试用临时库）。
 
 ## 准确性硬规矩
 
 缺头号基金（`IBIT` / `ETHA`）→ 只报已报数字，不推断方向（实证 3 次方向翻转）。
 缺 ≥3 只 → 当日合计不可用。缺 1-2 只小基金 → 标注后可引用。
 代码实现为 `etf_core.SEVERITY_OK/MINOR/MAJOR`，报告自动降级措辞。
+
+解析全程 fail-closed：未知列、行宽不符、合并单元格、明细≠Total、同日冲突，一律抛
+`ValueError`，绝不"猜一格继续跑"。
 
 ## 定时任务
 
@@ -80,12 +111,27 @@ cd /Users/a1/Documents/ai+探索/ETF监控
 
 日报投递：WorkBuddy 会话 + Obsidian `04-投资/ETF资金流向.md` + 邮件。
 
+GitHub Actions 侧（远端）：`.github/workflows/tests.yml` 跑两套测试，
+`market-digest.yml` 每天 09:00 Asia/Shanghai 出摘要（默认不发送）。
+
 ## 性能基线（2026-12-11 实测）
 
 | 环节 | 旧版 | 新版 |
 |---|---|---|
 | 抓数+入库+截图 | 41.8s | 2.4s |
 | 只出报告 | 1.1s | 0.84s |
+| 趋势看板 | 缺 echarts 即崩 | 0.09s，依赖自动下载 |
 
 旧版慢因：价格源串行重试 binance.com（10s×3）+ coingecko（×3）+ 每轮 sleep 2s，
 在本机 30 秒全在超时空转。新版三路并行 + 只打可达源 + 一次抓全量历史。
+
+## 提交纪律
+
+Defaults must remain dry run. 不提交密钥、真实飞书 webhook、私人 X 导出、
+生成的报告、虚拟环境或缓存。没有用户授权与验收，不启用定时、真实消息、
+新凭证或生产部署。
+
+实际范围：ETF 解析、有界 RSS/Atom 摘录、显式提供的授权 X 导出导入、配置化的
+官方公告证据、有界的 Binance/OKX 上新候选、可选飞书发送。**未实现/未验证**：
+X 自动监控、交易所活动全量发现与资格校验、全量美股/加密新闻、飞书签名投递、
+端到端线上可用性。文档与状态汇报必须保留这些边界。离线测试通过不代表线上源可用。

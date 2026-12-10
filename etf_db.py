@@ -11,46 +11,69 @@
 且把未报送 '-' 写成 0.0）已于 v3 废弃。历史数据从 Farside 全量页重建，
 旧表保留为 *_legacy 备查。数据层见 etf_core.py。
 """
+from __future__ import annotations
+
+import argparse
 import json
 import sys
 
 import etf_core as core
 
 
-def main(argv: list[str]) -> int:
-    as_json = '--json' in argv
-    fetch_only = '--fetch' in argv
-    report_only = '--report' in argv
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='BTC/ETH 现货 ETF 资金流向监控')
+    parser.add_argument('--fetch', action='store_true', help='只抓数入库')
+    parser.add_argument('--report', action='store_true', help='只出报告（不联网）')
+    parser.add_argument('--json', action='store_true', help='输出机读摘要')
+    parser.add_argument('--quiet', action='store_true', help='不打印过程')
+    args = parser.parse_args(argv)
 
-    stats = {}
-    if not report_only:
-        if not as_json:
-            print('抓取 Farside 全量历史 ...')
-        stats.update(core.sync(verbose=not as_json))
+    # 两个都不指定 = 全流程
+    do_fetch = args.fetch or not args.report
+    do_report = args.report or not args.fetch
 
-    if not fetch_only:
+    result: dict = {}
+    verbose = not (args.json or args.quiet)
+
+    if do_fetch:
+        result.update(core.sync(verbose=verbose))
+
+    if do_report:
+        import enhanced_etf_report as report
+
         conn = core.connect(readonly=True)
         try:
-            import enhanced_etf_report as report
             html_path, png_path = report.render(conn)
         finally:
             conn.close()
-        stats['html'] = str(html_path)
-        stats['png'] = str(png_path)
-        if not as_json:
-            print(f'  报告: {html_path}')
-            print(f'  截图: {png_path}')
+        result['html'] = str(html_path)
+        result['png'] = str(png_path) if png_path else None
+        if verbose:
+            print(f'  📸 {png_path or "(截图失败，HTML 已生成: " + str(html_path) + ")"}')
 
-    if as_json:
-        print(json.dumps(stats, ensure_ascii=False, indent=2, default=str))
-
-    # 抓数失败时以非零退出，便于巡检判断
-    for asset in ('BTC', 'ETH'):
-        if stats.get(asset) and not stats[asset].get('rows'):
-            print(f'ERROR: {asset} 没有抓到任何数据', file=sys.stderr)
-            return 1
+    if args.json:
+        print(json.dumps(_summary(result), ensure_ascii=False, indent=2))
     return 0
 
 
+def _summary(result: dict) -> dict:
+    """把内部统计压成机读摘要 —— 只放下游真正要用的字段。"""
+    out: dict = {}
+    for asset in core.ASSETS:
+        if asset in result:
+            out[asset] = {
+                'rows': result[asset]['rows'],
+                'latest': result[asset]['latest'],
+                'tickers': len(result[asset]['tickers']),
+                'warnings': result[asset]['warnings'],
+            }
+    if 'prices' in result:
+        out['prices'] = result['prices']
+    for key in ('html', 'png', 'elapsed_fetch', 'elapsed_total', 'migrated'):
+        if key in result:
+            out[key] = result[key]
+    return out
+
+
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())

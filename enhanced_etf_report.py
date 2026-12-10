@@ -177,8 +177,8 @@ def build_html(conn, now=None):
 
     last, y_eth = a['last'], a['y_eth']
     w7b, w30b, w7e, w30e = a['w7b'], a['w30b'], a['w7e'], a['w30e']
-    btc_names = core.ASSETS['BTC']['names']
-    eth_names = core.ASSETS['ETH']['names']
+    btc_names = core.names_for('BTC')
+    eth_names = core.names_for('ETH')
 
     btc_incomplete = core.day_severity('BTC', last) != core.SEVERITY_OK
     eth_incomplete = bool(y_eth) and core.day_severity('ETH', y_eth) != core.SEVERITY_OK
