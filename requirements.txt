@@ -1,2 +1,4 @@
+# 必须用 /usr/bin/python3（macOS 系统 Python 3.9）。
+# playwright / curl_cffi 只装在该解释器下。
 curl_cffi>=0.7.0
 playwright>=1.45.0

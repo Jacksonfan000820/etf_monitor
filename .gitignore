@@ -1,5 +1,8 @@
-# Database
+# 数据库（本地数据，含历史，不入库）
 *.db
+*.db.bak_*
+*.db-wal
+*.db-shm
 
 # Python
 __pycache__/
@@ -9,14 +12,22 @@ __pycache__/
 # macOS
 .DS_Store
 
-# IDE
+# IDE / AI agent 本地上下文
 .vscode/
 .idea/
+.workbuddy/
 
-# Temp output
+# 报告产物（每日生成，体积大；趋势看板是单文件交付物，保留）
 /tmp/
-*.html
 *.png
+*.html
+!etf_trend_dashboard.html
 
-# AI agent context (local)
-AGENTS.md
+# 运行日志
+*.log
+
+# 本地 echarts 缓存（首次运行自动下载）
+_vendor/
+
+# 报告归档目录
+报告归档/
