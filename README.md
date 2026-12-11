@@ -1,4 +1,4 @@
-# Market Intelligence
+# 市场观察｜加密资产 ETF 与资讯日报
 
 **以来源证据为基础的市场观察工具：BTC/ETH 现货 ETF 资金流、新闻摘录与本地日报。**
 
