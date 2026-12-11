@@ -426,6 +426,106 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNone(core._cell('', float))
         self.assertEqual(core._cell('0.0', float), 0.0)
 
+    def test_export_refuses_to_shrink(self):
+        """覆盖已有历史是永久性数据丢失，必须硬拦。
+
+        真实事故（2026-12-11 首次跑 Actions）：CI 空库只抓到当天价格，
+        导出时把 165 行 prices.csv 覆盖成 1 行。
+        """
+        full = core.connect(os.path.join(self.tmp, 'full.db'))
+        core.init_schema(full)
+        core.store_prices(full, {'btc': 40000.0, 'eth': 2000.0, 'fg': 20}, date(2026, 12, 8))
+        core.store_prices(full, {'btc': 41000.0, 'eth': 2100.0, 'fg': 21}, date(2026, 12, 9))
+        core.export_csv(full, self.snap)
+        full.close()
+        self.assertEqual(core._row_count(os.path.join(self.snap, 'prices.csv')), 2)
+
+        # 只有 1 天的残缺库来导出 → 必须拒绝
+        thin = core.connect(os.path.join(self.tmp, 'thin.db'))
+        core.init_schema(thin)
+        core.store_prices(thin, {'btc': 42000.0, 'eth': 2200.0, 'fg': 22}, date(2026, 12, 10))
+        with self.assertRaises(ValueError) as ctx:
+            core.export_csv(thin, self.snap)
+        self.assertIn('prices.csv', str(ctx.exception))
+        # 拒绝后磁盘上的历史必须完好
+        self.assertEqual(core._row_count(os.path.join(self.snap, 'prices.csv')), 2)
+        # 显式放行才覆盖
+        core.export_csv(thin, self.snap, allow_shrink=True)
+        self.assertEqual(core._row_count(os.path.join(self.snap, 'prices.csv')), 1)
+        thin.close()
+
+
+class SyncSeedingTests(unittest.TestCase):
+    """空库必须先吃 CSV 打底，否则会把 Git 里的历史覆盖掉。
+
+    真实事故（2026-12-11 首次跑 Actions）：CI 每次全新 checkout，库是空的。
+    Farside 返回全量资金流历史，所以 flows/daily 侥幸没事；但 prices 是逐日
+    快照、只能抓到当天，导出时 165 行历史被砍成 1 行。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.snap = os.path.join(self.tmp, 'data')
+        os.makedirs(self.snap)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _seed_csv(self):
+        with open(os.path.join(self.snap, 'prices.csv'), 'w', encoding='utf-8') as fh:
+            fh.write('date,btc_price,eth_price,fear_greed\n')
+            fh.write('2026-12-08,40000,2000,20\n')
+            fh.write('2026-12-09,41000,2100,21\n')
+        with open(os.path.join(self.snap, 'daily.csv'), 'w', encoding='utf-8') as fh:
+            fh.write('date,asset,total,published,n_reported,n_active,complete\n')
+            fh.write('2026-12-09,BTC,100.0,100.0,1,1,1\n')
+        with open(os.path.join(self.snap, 'flows.csv'), 'w', encoding='utf-8') as fh:
+            fh.write('date,asset,ticker,flow\n')
+            fh.write('2026-12-09,BTC,IBIT,100.0\n')
+
+    def _fake_fetch(self):
+        """只返回「今天」一条：模拟 CI 上 Farside 返回全量但价格只有当天。"""
+        return {
+            'BTC': {'tickers': ['IBIT'], 'records': [
+                {'date': '2026-12-10', 'flows': {'IBIT': 50.0},
+                 'published_total': 50.0}]},
+            'ETH': {'tickers': ['ETHA'], 'records': [
+                {'date': '2026-12-10', 'flows': {'ETHA': 20.0},
+                 'published_total': 20.0}]},
+            'prices': {'btc': 42000.0, 'eth': 2200.0, 'fg': 22, 'source': 'test'},
+        }
+
+    def test_empty_db_is_seeded_from_csv_before_fetch(self):
+        self._seed_csv()
+        db = os.path.join(self.tmp, 'ci.db')
+        with patch.object(core, 'fetch_all', return_value=self._fake_fetch()):
+            stats = core.sync(db, verbose=False, snapshot_dir=self.snap)
+        self.assertEqual(stats['seeded'], {'daily': 1, 'flows': 1, 'prices': 2})
+
+        conn = core.connect(db, readonly=True)
+        try:
+            # 历史价格必须还在，不能只剩今天一行
+            dates = [r[0] for r in conn.execute('SELECT date FROM prices ORDER BY date')]
+            self.assertEqual(dates[:2], ['2026-12-08', '2026-12-09'])
+            self.assertEqual(len(dates), 3)   # 打底 2 天 + 今天 1 天
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM daily').fetchone()[0], 3)
+        finally:
+            conn.close()
+
+        # 导出的 prices 不能比打底前少
+        self.assertEqual(core._row_count(os.path.join(self.snap, 'prices.csv')), 3)
+
+    def test_empty_db_without_csv_seeds_nothing(self):
+        db = os.path.join(self.tmp, 'bare.db')
+        with patch.object(core, 'fetch_all', return_value=self._fake_fetch()):
+            stats = core.sync(db, verbose=False, snapshot_dir=self.snap)
+        self.assertEqual(stats['seeded'], {})   # 目录里没有 CSV，打底空转
+        conn = core.connect(db, readonly=True)
+        try:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM prices').fetchone()[0], 1)
+        finally:
+            conn.close()
+
 
 class NetworkFailureTests(unittest.TestCase):
     def test_http_failure_raises(self):
@@ -727,7 +827,8 @@ def main():
     loader = unittest.TestLoader()
     for cls in (ParseTests, SeverityTests, SummaryTests, CalendarTests,
                 StoreTests, PriceTests, SnapshotTests, SnapshotGuardTests,
-                NetworkFailureTests, LiveDatabaseTests, ReportTests):
+                SyncSeedingTests, NetworkFailureTests, LiveDatabaseTests,
+                ReportTests):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     runner = unittest.TextTestRunner(verbosity=2 if verbose else 1)
     return 0 if runner.run(suite).wasSuccessful() else 1

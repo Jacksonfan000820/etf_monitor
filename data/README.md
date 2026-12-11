@@ -44,6 +44,19 @@ CSV 用 `python etf_db.py --import` 重建。
 3. **缺 `IBIT`（BTC）或 `ETHA`（ETH）的当天，方向不可信。** 这两只是头部基金，
    缺了它们合计常会翻向。
 
+## 为什么这些文件值得 commit
+
+`etf_flows.db` 是二进制，Git 看不了差异、review 不了改动，也容易被误提交成
+几百 MB 的历史包袱。换成 CSV 之后：
+
+- `git log -- data/daily.csv` 就是一部资金流编年史，每天多少、哪只基金改了口径，一目了然
+- 可以 `git diff` 看清 Farside 到底回改了哪一行
+- 任何人 clone 下来 `python etf_db.py --import` 就能得到完整可查的数据库
+- 外部脚本可以直接喂 CSV，不需要装 Python 或理解 SQLite
+
+因为资金流是**只增不改**的，导出时如果新行数比磁盘上已有的少，代码会**直接报错**而不是
+覆盖 —— 防止空库把历史砍掉。确实需要收缩（例如清掉错误行）时显式传 `allow_shrink=True`。
+
 ## 数据来源
 
 资金流 [Farside Investors](https://farside.co.uk/)，价格

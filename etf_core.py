@@ -549,12 +549,26 @@ def _cell(text: str, cast):
     return cast(text)
 
 
-def export_csv(conn: sqlite3.Connection, out_dir: str | None = None) -> dict[str, str]:
+def _row_count(path: str) -> int:
+    """已存在的 CSV 有多少数据行（不含表头）。文件不存在返回 0。"""
+    if not os.path.exists(path):
+        return 0
+    with open(path, encoding='utf-8') as fh:
+        return max(sum(1 for _ in fh) - 1, 0)
+
+
+def export_csv(conn: sqlite3.Connection, out_dir: str | None = None,
+               allow_shrink: bool = False) -> dict[str, str]:
     """把库导出成三份 CSV（daily / flows / prices）。返回 {表名: 路径}。
 
     幂等：同样的库导出同样的字节，所以「内容没变」时 Git 不会产生空提交。
     prices 不含 fetched_at —— 那是抓取时间戳，每次运行都变，会让每天都产生
     无意义的 diff。数据的「日期」才是唯一有意义的维度。
+
+    **行数变少直接报错**（除非 allow_shrink）。这三张表都是只增不改的：资金流
+    来自 Farside 全量历史，价格是一天一行。导出行数比磁盘上已有的少，唯一
+    可能是库不完整（例如 CI 空库没打底），此时覆盖就等于永久删掉 Git 里的历史。
+    2026-12-11 首次跑 Actions 时 prices.csv 就这样从 165 行被砍成 1 行。
     """
     import csv
 
@@ -571,11 +585,20 @@ def export_csv(conn: sqlite3.Connection, out_dir: str | None = None) -> dict[str
     for table, sql in queries.items():
         cols = SNAPSHOT_COLUMNS[table]
         path = os.path.join(target, f'{table}.csv')
+        rows = [[_fmt(row[c]) for c in cols] for row in conn.execute(sql)]
+
+        if not allow_shrink:
+            before = _row_count(path)
+            if before and len(rows) < before:
+                raise ValueError(
+                    f'{table}.csv 将要从 {before} 行缩到 {len(rows)} 行，'
+                    f'疑似库不完整（空库未打底？）。拒绝覆盖，'
+                    f'确认无误可 export_csv(..., allow_shrink=True)。')
+
         with open(path, 'w', encoding='utf-8', newline='') as fh:
             writer = csv.writer(fh, lineterminator='\n')
             writer.writerow(cols)
-            for row in conn.execute(sql):
-                writer.writerow([_fmt(row[c]) for c in cols])
+            writer.writerows(rows)
         written[table] = path
     return written
 
@@ -632,12 +655,29 @@ def import_csv(conn: sqlite3.Connection, src_dir: str | None = None) -> dict[str
 
 def sync(db_path: str | None = None, verbose: bool = True,
          snapshot_dir: str | None = None) -> dict:
-    """一条命令完成：抓全量 → 入库 → 写价格 → 导 CSV 快照。返回诊断信息。"""
+    """一条命令完成：抓全量 → 入库 → 写价格 → 导 CSV 快照。返回诊断信息。
+
+    **空库会先用 CSV 快照打底。** 这一步不是可选的便利功能，是正确性要求：
+    Farside 每次返回全量资金流历史，所以 flows/daily 从空库抓也是完整的；
+    但 `prices` 是逐日快照，只能抓到「今天」。CI 每次都是全新 checkout（库在
+    .gitignore 里），不打底就会用 1 行价格覆盖掉 165 行历史 —— 2026-12-11
+    首次跑 Actions 时真实发生过。
+    """
     t0 = time.perf_counter()
     conn = connect(db_path)
     try:
         init_schema(conn)
         migrated = migrate_legacy(conn)
+
+        # 只在库确实是空的时候打底，避免用旧 CSV 覆盖本地已经更新的库
+        seeded = None
+        if not conn.execute('SELECT 1 FROM daily LIMIT 1').fetchone():
+            try:
+                seeded = import_csv(conn, snapshot_dir)
+            except (FileNotFoundError, ValueError) as exc:
+                if verbose:
+                    print(f'  (CSV 打底跳过：{exc})')
+
         data = fetch_all()
         elapsed_fetch = time.perf_counter() - t0
 
@@ -648,12 +688,15 @@ def sync(db_path: str | None = None, verbose: bool = True,
         stats['prices'] = data['prices']
         stats['prices_written'] = store_prices(conn, data['prices'])
         stats['migrated'] = migrated
+        stats['seeded'] = seeded
         stats['elapsed_fetch'] = round(elapsed_fetch, 2)
         # CSV 快照是入库的收尾动作：库是本地缓存，CSV 才是要提交到 Git 的真相
         stats['snapshot'] = export_csv(conn, snapshot_dir)
         stats['elapsed_total'] = round(time.perf_counter() - t0, 2)
 
         if verbose:
+            if seeded:
+                print(f'  空库打底：' + ' / '.join(f'{k} {v}' for k, v in seeded.items()))
             for asset in ASSETS:
                 s = stats[asset]
                 print(f'  {asset}: {s["rows"]} 行 / {len(s["tickers"])} 只基金'
