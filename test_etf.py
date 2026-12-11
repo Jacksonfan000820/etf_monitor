@@ -421,10 +421,17 @@ class ReportTests(unittest.TestCase):
 
     def test_key_numbers_present(self):
         html = self.rep.build_html(self.conn)
-        series = core.load_series(self.conn, 'BTC')
-        for n in (7, 30):
-            w = core.window_sum(series, n, 'BTC')
-            self.assertIn(self.rep.fm(w['total']), html, f'{n} 日数字未上页')
+        a = self.rep.analyze(self.conn)
+        # 报告用的是"最后完整日"基准，断言必须取同一基准，不能自己重算
+        for key in ('w7b', 'w30b'):
+            self.assertIn(self.rep.fm(a[key]['total']), html, f'{key} 数字未上页')
+
+    def test_color_classes_not_inlined(self):
+        """回归保护：曾把 '#dc2626' 填进 class 属性，导致大数字全部不上色。"""
+        html = self.rep.build_html(self.conn)
+        self.assertNotRegex(html, r'class="[^"]*#[0-9a-fA-F]{6}')
+        # 大数字必须带上语义色 class
+        self.assertRegex(html, r'class="(vl|big|kpi-v) (pos|neg|zero)')
 
     def test_never_states_direction_when_major(self):
         """有 major 日时，趋势句必须是"不作结论"，不能给方向。"""
@@ -433,9 +440,6 @@ class ReportTests(unittest.TestCase):
         if w7['reliable'] and w30['reliable']:
             self.skipTest('当前无 major 日，该断言不适用')
 
-        class FakeDay(dict):
-            pass
-
         # 直接构造一个 major 窗口，验证措辞分支
         fake = [{'date': f'2026-01-0{i}', 'total': -10.0, 'complete': False,
                  'n_reported': 1, 'n_active': 12, 'flows': {'IBIT': None}}
@@ -443,6 +447,31 @@ class ReportTests(unittest.TestCase):
         w = core.window_sum(fake, 7, 'BTC')
         self.assertFalse(w['reliable'])
         self.assertTrue(w['major_days'])
+
+    def test_window_falls_back_to_last_complete_day(self):
+        """最新日只是初步版时，窗口要回退到最后一个完整日，而不是整体作废。
+
+        回归保护：曾经直接用 series[-n:]，导致 12-10 只报 9/12 就把 7/30 日
+        全部标成不可用 —— 但截至 12-09 的数据其实完全可靠。
+        """
+        a = self.rep.analyze(self.conn)
+        last_date = a['last']['date']
+        for key in ('w7b', 'w30b', 'w7e', 'w30e'):
+            w = a[key]
+            self.assertTrue(w['reliable'], f'{key} 应可用')
+            self.assertLessEqual(w['end'], last_date)
+            # 基准日必须是完整日
+            self.assertEqual(w['days'][-1]['date'], w['end'])
+            self.assertTrue(w['days'][-1]['complete'], f'{key} 基准日不是完整日')
+
+    def test_trend_states_as_of_when_lagging(self):
+        """基准日落后最新日时，趋势句必须写明"截至某日"。"""
+        a = self.rep.analyze(self.conn)
+        html = self.rep.build_html(self.conn)
+        if a['w30b']['end'] >= a['last']['date']:
+            self.skipTest('基准日未落后，该断言不适用')
+        self.assertIn(f'截至 {a["w30b"]["end"]}', html)
+        self.assertIn('不含最新未补全日', html)
 
 
 class RenderTests(unittest.TestCase):

@@ -40,6 +40,14 @@ def fm_short(v):
 
 
 def color(v):
+    """语义色 class 名（配合 .pos / .neg 使用）。"""
+    if v is None or v == 0:
+        return 'zero'
+    return 'pos' if v > 0 else 'neg'
+
+
+def ink(v):
+    """同 color() 但返回内联 style 值，用于 class 拼不进去的场景。"""
     if v is None:
         return ZERO
     return POS if v > 0 else (NEG if v < 0 else ZERO)
@@ -63,12 +71,9 @@ def analyze(conn):
     eth_by_date = {d['date']: d for d in eth}
     y_eth = eth_by_date.get(last['date']) or (eth[-1] if eth else None)
 
-    w7b = core.window_sum(btc, 7, 'BTC')
-    w30b = core.window_sum(btc, 30, 'BTC')
-    w7e = core.window_sum(eth, 7, 'ETH')
-    w30e = core.window_sum(eth, 30, 'ETH')
-
-    # 完整交易日才能用于趋势判断
+    # 窗口基准 = 最后一个**完整**交易日。
+    # 直接用最新日会把初步日的缺口带进整个窗口，让 7/30 日数字全部标红不可用 ——
+    # 而截至上一个完整日的数据其实是可靠的。初步日本身仍照原样展示并标注。
     def last_complete(series):
         for d in reversed(series):
             if d['complete']:
@@ -77,6 +82,13 @@ def analyze(conn):
 
     btc_complete = last_complete(btc)
     eth_complete = last_complete(eth)
+    btc_base = btc[:btc.index(btc_complete) + 1] if btc_complete else btc
+    eth_base = eth[:eth.index(eth_complete) + 1] if eth_complete else eth
+
+    w7b = core.window_sum(btc_base, 7, 'BTC')
+    w30b = core.window_sum(btc_base, 30, 'BTC')
+    w7e = core.window_sum(eth_base, 7, 'ETH')
+    w30e = core.window_sum(eth_base, 30, 'ETH')
 
     px = core.latest_prices(conn)
     stats = core.db_stats(conn)
@@ -176,6 +188,7 @@ def build_html(conn, now=None):
     now = now or datetime.now()
 
     last, y_eth = a['last'], a['y_eth']
+    latest_date = last['date']  # 库里最新交易日，用于判断窗口基准是否落后
     w7b, w30b, w7e, w30e = a['w7b'], a['w30b'], a['w7e'], a['w30e']
     btc_names = core.names_for('BTC')
     eth_names = core.names_for('ETH')
@@ -184,7 +197,9 @@ def build_html(conn, now=None):
     eth_incomplete = bool(y_eth) and core.day_severity('ETH', y_eth) != core.SEVERITY_OK
     head = headline(w7b, w7e)
 
-    # 趋势结论：只要窗口内有 major 日就不下结论；仅有 minor 日则标注后给结论
+    # 趋势结论：只要窗口内有 major 日就不下结论；仅有 minor 日则标注后给结论。
+    # 窗口基准是最后一个完整日，可能早于最新日 —— 必须把基准日写进句子，
+    # 否则读者会误以为这个数字包含最新那天。
     def trend_text(w7, w30, asset, label):
         if not (w7['reliable'] and w30['reliable']):
             bad = len(w7['major_days']) + len(w30['major_days'])
@@ -194,12 +209,19 @@ def build_html(conn, now=None):
         if w7['minor_days'] or w30['minor_days']:
             n = len(set(w7['minor_days']) | set(w30['minor_days']))
             caveat = f'（{n} 日缺小基金，幅度略偏低）'
+        # 基准日落后于最新日时点明，避免把"截至某日"读成"含最新日"
+        as_of = ''
+        if w30['end'] and latest_date and w30['end'] < latest_date:
+            as_of = f'（截至 {w30["end"]}，不含最新未补全日）'
         v7, v30 = w7['total'], w30['total']
         if v7 > 0 and v30 > 0:
-            return f'{label} 7 日 {fm(v7)}、30 日 {fm(v30)}，中期资金持续净流入{caveat}。'
+            return (f'{label} 7 日 {fm(v7)}、30 日 {fm(v30)}，'
+                    f'中期资金持续净流入{caveat}{as_of}。')
         if v7 < 0 and v30 < 0:
-            return f'{label} 7 日 {fm(v7)}、30 日 {fm(v30)}，中期资金持续净流出{caveat}。'
-        return f'{label} 7 日 {fm(v7)}、30 日 {fm(v30)}，短期与中期方向背离，属震荡整理{caveat}。'
+            return (f'{label} 7 日 {fm(v7)}、30 日 {fm(v30)}，'
+                    f'中期资金持续净流出{caveat}{as_of}。')
+        return (f'{label} 7 日 {fm(v7)}、30 日 {fm(v30)}，'
+                f'短期与中期方向背离，属震荡整理{caveat}{as_of}。')
 
     btc_trend = trend_text(w7b, w30b, 'BTC', '<strong>BTC</strong>')
     eth_trend = trend_text(w7e, w30e, 'ETH', '<strong>ETH</strong>')
@@ -275,7 +297,7 @@ body{{background:linear-gradient(180deg,#f8fafc,#eef2f7);color:#0f172a;
 .nums .lb{{color:#64748b;font-size:13px;font-weight:600;margin-bottom:12px;letter-spacing:.4px}}
 .nums .vl{{font-size:64px;font-weight:700;font-variant-numeric:tabular-nums;
  line-height:1;letter-spacing:-2.5px}}
-.pos{{color:{POS}}}.neg{{color:{NEG}}}
+.pos{{color:{POS}}}.neg{{color:{NEG}}}.zero{{color:{ZERO}}}
 .legend{{display:flex;gap:22px;font-size:11px;color:#64748b;text-transform:uppercase;
  letter-spacing:1.4px;font-weight:600;margin-bottom:14px;align-items:center}}
 .dot{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:7px;vertical-align:middle}}
@@ -369,7 +391,7 @@ body{{background:linear-gradient(180deg,#f8fafc,#eef2f7);color:#0f172a;
 
 <div class="grid2">
   <div class="card">
-    <div class="lb2"><span class="dot" style="background:{color(last['total'])}"></span>
+    <div class="lb2"><span class="dot" style="background:{ink(last['total'])}"></span>
       当日 BTC ETF · {last['date'][5:]} {badge(last)}</div>
     <div class="big {color(last['total'])}">{fm(last['total'])}</div>
     <div class="lb2" style="margin-bottom:10px">头号基金</div>
@@ -378,7 +400,7 @@ body{{background:linear-gradient(180deg,#f8fafc,#eef2f7);color:#0f172a;
     <div class="chips">{chips(last, btc_names)}</div>
   </div>
   <div class="card">
-    <div class="lb2"><span class="dot" style="background:{color(y_eth['total']) if y_eth else ZERO}"></span>
+    <div class="lb2"><span class="dot" style="background:{ink(y_eth['total']) if y_eth else ZERO}"></span>
       当日 ETH ETF · {y_eth['date'][5:] if y_eth else '—'} {badge(y_eth, 'ETH')}</div>
     <div class="big {color(y_eth['total']) if y_eth else ''}">{fm(y_eth['total']) if y_eth else '—'}</div>
     <div class="lb2" style="margin-bottom:10px">头号基金</div>
