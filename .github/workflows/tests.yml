@@ -4,12 +4,19 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
-    # 3.9 与本机生产解释器对齐，确保 3.9 兼容性不会悄悄退化
+    # 3.9 与本机生产解释器对齐，确保 3.9 兼容性不会悄悄退化。
+    # ubuntu-latest 已升到 24.04+，官方 setup-python 在这些镜像上不再提供 3.9
+    # （报 "The version '3.9' ... was not found for Ubuntu 26.04"），
+    # 所以 3.9 单独钉在 ubuntu-22.04 上跑 —— 那里还有 3.9。
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.9', '3.11']
+        include:
+          - python-version: '3.9'
+            os: ubuntu-22.04
+          - python-version: '3.11'
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -58,6 +65,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      # offline_demo 与 etf_db --import 都只需要标准库 + exchange_calendars，
+      # 所以这里装完整依赖，和本地行为保持一致。
       - run: python -m pip install -r requirements.txt
       - name: Historical fixture preview must not touch the network
         run: python scripts/offline_demo.py | head -40
