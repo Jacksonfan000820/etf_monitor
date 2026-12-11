@@ -1,0 +1,113 @@
+name: Daily ETF flows
+
+# 每天自动抓 BTC/ETH 现货 ETF 资金流，把结果写进 data/*.csv 并提交回仓库。
+#
+# 时间（北京时间，cron 用 UTC）：
+#   10:30  Farside 放出前一日 Total 之后
+#   18:00  机构补报完毕后的复核（很多基金晚报，上午常是初步版）
+# 周日不跑：美股周末休市，跑了也只会得到同样的数据。
+#
+# 只提交纯文本 CSV，不提交 etf_flows.db —— 数据库是二进制，既无法 review 也无法 diff，
+# 而且随时可以从 CSV 重建（`python etf_db.py --import`）。
+
+on:
+  schedule:
+    - cron: '30 2 * * 1-6'   # 10:30 Asia/Shanghai (Mon-Sat)
+    - cron: '0 10 * * 1-6'   # 18:00 Asia/Shanghai (Mon-Sat)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: etf-flows
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # schedule 触发时 checkout 处于 detached HEAD，直接 `git push` 会报
+          # "not currently on a branch"。显式检出分支名。
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Fetch flows and write CSV snapshot
+        # 抓取全程 fail-closed：解析结构不符会抛错，整个 job 失败，绝不提交半截数据。
+        # 必须显式 pipefail —— 否则 `| tee` 会把 etf_db 的非零退出码吞掉，
+        # 抓取失败也可能一路「成功」到最后，把空数据当正常结果提交。
+        run: |
+          set -euo pipefail
+          python etf_db.py --json | tee summary.json
+
+      - name: Show summary
+        if: always()
+        run: cat summary.json || true
+
+      - name: Commit snapshot if it changed
+        id: commit
+        run: |
+          set -euo pipefail
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/
+
+          if git diff --cached --quiet; then
+            echo '数据无变化，不产生提交。'
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 提交信息直接从数据里取，让 git log 本身可读
+          MSG=$(python - <<'PY'
+          import csv, collections
+          latest = collections.defaultdict(dict)
+          with open('data/daily.csv', encoding='utf-8') as fh:
+              for row in csv.DictReader(fh):
+                  latest[row['asset']][row['date']] = (
+                      row['total'], row['n_reported'], row['n_active'])
+          parts = []
+          for asset in ('BTC', 'ETH'):
+              days = latest.get(asset) or {}
+              if not days:
+                  continue
+              day = max(days)
+              total, n_rep, n_act = days[day]
+              if total == '':
+                  parts.append(f'{asset} {day} 无合计')
+              else:
+                  tag = '' if n_rep == n_act else f' ({n_rep}/{n_act} 已报)'
+                  parts.append(f'{asset} {total}M{tag}')
+          print(f"data: {' / '.join(parts) or '空快照'}")
+          PY
+          )
+          git commit -m "$MSG"
+          git push
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+          echo "提交：$MSG"
+
+      - name: Note in job summary
+        if: always()
+        run: |
+          {
+            echo '## ETF flows'
+            echo ''
+            if [ -f summary.json ]; then
+              echo '```json'
+              cat summary.json
+              echo '```'
+            fi
+            echo ''
+            echo "CSV 变更：${{ steps.commit.outputs.changed }}"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -516,9 +516,123 @@ def names_for(asset: str) -> dict:
     cfg = ASSETS[asset]
     return {**cfg.get('optional_names', {}), **cfg['names']}
 
+# ---------------------------------------------------------------- CSV 快照（Git 友好）
 
-def sync(db_path: str | None = None, verbose: bool = True) -> dict:
-    """一条命令完成：抓全量 → 入库 → 写价格。返回诊断信息。"""
+# 数据库不入库（*.db 在 .gitignore 里、二进制无法 code review），改用纯文本 CSV
+# 作为「数据真相源」。字段全小写 ASCII，列序固定，方便 GitHub 上看 diff 与外部复用。
+SNAPSHOT_DIR = os.environ.get('ETF_SNAPSHOT_DIR') or os.path.join(BASE_DIR, 'data')
+
+SNAPSHOT_COLUMNS = {
+    'daily': ('date', 'asset', 'total', 'published', 'n_reported', 'n_active', 'complete'),
+    'flows': ('date', 'asset', 'ticker', 'flow'),
+    'prices': ('date', 'btc_price', 'eth_price', 'fear_greed'),
+}
+
+
+def _fmt(value) -> str:
+    """CSV 单元格：None → 空串（关键！空 ≠ 0），浮点去掉浮点尾巴，bool → 1/0。"""
+    if value is None:
+        return ''
+    if isinstance(value, bool):
+        return '1' if value else '0'
+    if isinstance(value, float):
+        text = f'{value:.6f}'.rstrip('0').rstrip('.')
+        return '0' if text in ('', '-0') else text
+    return str(value)
+
+
+def _cell(text: str, cast):
+    """CSV 反序列化：空串一律回 None，绝不把空当 0。"""
+    text = (text or '').strip()
+    if text == '':
+        return None
+    return cast(text)
+
+
+def export_csv(conn: sqlite3.Connection, out_dir: str | None = None) -> dict[str, str]:
+    """把库导出成三份 CSV（daily / flows / prices）。返回 {表名: 路径}。
+
+    幂等：同样的库导出同样的字节，所以「内容没变」时 Git 不会产生空提交。
+    prices 不含 fetched_at —— 那是抓取时间戳，每次运行都变，会让每天都产生
+    无意义的 diff。数据的「日期」才是唯一有意义的维度。
+    """
+    import csv
+
+    target = out_dir or SNAPSHOT_DIR
+    os.makedirs(target, exist_ok=True)
+    written: dict[str, str] = {}
+
+    queries = {
+        'daily': 'SELECT date,asset,total,published,n_reported,n_active,complete '
+                 'FROM daily ORDER BY asset,date',
+        'flows': 'SELECT date,asset,ticker,flow FROM flows ORDER BY asset,ticker,date',
+        'prices': 'SELECT date,btc_price,eth_price,fear_greed FROM prices ORDER BY date',
+    }
+    for table, sql in queries.items():
+        cols = SNAPSHOT_COLUMNS[table]
+        path = os.path.join(target, f'{table}.csv')
+        with open(path, 'w', encoding='utf-8', newline='') as fh:
+            writer = csv.writer(fh, lineterminator='\n')
+            writer.writerow(cols)
+            for row in conn.execute(sql):
+                writer.writerow([_fmt(row[c]) for c in cols])
+        written[table] = path
+    return written
+
+
+def import_csv(conn: sqlite3.Connection, src_dir: str | None = None) -> dict[str, int]:
+    """把 CSV 回灌进库（CI 里用：Git 拉下来的 CSV → 建库）。
+
+    用 INSERT OR REPLACE，与 store() 的语义一致，重复导入幂等。
+    prices 的 fetched_at 用文件时间兜底，仅为满足 NOT NULL 之外的审计习惯。
+    """
+    import csv
+
+    source = src_dir or SNAPSHOT_DIR
+    init_schema(conn)
+    counts: dict[str, int] = {}
+
+    loaders = {
+        'daily': ('INSERT OR REPLACE INTO daily'
+                  '(date,asset,total,published,n_reported,n_active,complete) '
+                  'VALUES(?,?,?,?,?,?,?)',
+                  (str, str, float, float, int, int, int)),
+        'flows': ('INSERT OR REPLACE INTO flows(date,asset,ticker,flow) VALUES(?,?,?,?)',
+                  (str, str, str, float)),
+        'prices': ('INSERT OR REPLACE INTO prices(date,btc_price,eth_price,fear_greed,'
+                   'fetched_at) VALUES(?,?,?,?,?)',
+                   (str, float, float, int, str)),
+    }
+
+    for table, (sql, casts) in loaders.items():
+        path = os.path.join(source, f'{table}.csv')
+        if not os.path.exists(path):
+            continue
+        rows = []
+        with open(path, encoding='utf-8', newline='') as fh:
+            reader = csv.DictReader(fh)
+            for record in reader:
+                values = [_cell(record.get(col), cast)
+                          for col, cast in zip(SNAPSHOT_COLUMNS[table], casts)]
+                if table == 'prices':
+                    values.append('imported')
+                # 主键列不允许为 None（空主键行视为损坏，直接跳过而非写脏数据）
+                if any(v is None for v in values[:{'daily': 2, 'flows': 3, 'prices': 1}[table]]):
+                    raise ValueError(f'{table}.csv 有主键为空的行：{record}')
+                # 非主键的数值列允许为 None（未报送），但 n_reported 等计数列不允许
+                if table == 'daily' and (values[4] is None or values[5] is None
+                                         or values[6] is None):
+                    raise ValueError(f'daily.csv 计数列为空：{record}')
+                rows.append(values)
+        with conn:
+            conn.executemany(sql, rows)
+        counts[table] = len(rows)
+    return counts
+
+
+def sync(db_path: str | None = None, verbose: bool = True,
+         snapshot_dir: str | None = None) -> dict:
+    """一条命令完成：抓全量 → 入库 → 写价格 → 导 CSV 快照。返回诊断信息。"""
     t0 = time.perf_counter()
     conn = connect(db_path)
     try:
@@ -535,6 +649,8 @@ def sync(db_path: str | None = None, verbose: bool = True) -> dict:
         stats['prices_written'] = store_prices(conn, data['prices'])
         stats['migrated'] = migrated
         stats['elapsed_fetch'] = round(elapsed_fetch, 2)
+        # CSV 快照是入库的收尾动作：库是本地缓存，CSV 才是要提交到 Git 的真相
+        stats['snapshot'] = export_csv(conn, snapshot_dir)
         stats['elapsed_total'] = round(time.perf_counter() - t0, 2)
 
         if verbose:
@@ -549,6 +665,7 @@ def sync(db_path: str | None = None, verbose: bool = True) -> dict:
                   f' (来源 {p["source"]})')
             if migrated:
                 print(f'  旧表已改名: {", ".join(migrated)}')
+            print(f'  CSV 快照: {os.path.dirname(list(stats["snapshot"].values())[0])}')
             print(f'  抓取入库 {stats["elapsed_fetch"]}s')
         return stats
     finally:

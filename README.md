@@ -52,27 +52,49 @@ python -m playwright install chromium
 ## 运行 ETF Monitor
 
 ```sh
-/usr/bin/python3 etf_db.py             # 抓全量 → 入库 → 出日报截图
-/usr/bin/python3 etf_db.py --fetch     # 只抓数入库（巡检/补录）
-/usr/bin/python3 etf_db.py --report    # 只用现有库出图，不联网
+/usr/bin/python3 etf_db.py             # 抓全量 → 入库 → 导 data/*.csv（默认，不出图）
+/usr/bin/python3 etf_db.py --report    # 只用现有库出日报截图（可选，不联网）
+/usr/bin/python3 etf_db.py --import    # 从 data/*.csv 回灌数据库（不联网）
 /usr/bin/python3 etf_db.py --json      # 机读摘要，供定时任务消费
 ```
 
-HTML 与 PNG 写入 `/tmp/etf_report_enhanced_YYYYMMDD_HHMM.*`。截图失败仍保留 HTML。
-`ETF_DB_PATH` 环境变量可指向别的库文件（测试用）。
+**默认只抓数据、不出图。** 长期价值在库和 CSV 里，日报截图是一次性消费，需要时用
+`--report` 显式生成。`ETF_DB_PATH` 可指向别的库（测试用），`ETF_SNAPSHOT_DIR` 可改 CSV 目录。
+
+### 数据存在哪
+
+| 位置 | 角色 | 是否入库 |
+|---|---|---|
+| `data/*.csv` | **数据真相源**，纯文本可 diff | ✅ 提交进 Git |
+| `etf_flows.db` | 本地缓存，随时可从 CSV 重建 | ❌ 在 `.gitignore` 里 |
+
+每次抓数结束自动导出 CSV；`git log data/` 就是一部资金流编年史。数据字段语义见
+[`data/README.md`](data/README.md)——**读之前务必知道「空 ≠ 0」**。
+
+### 自动运行（GitHub Actions）
+
+`.github/workflows/etf-flows.yml` 每个交易日（周一至周六）北京时间 **10:30** 和 **18:00**
+各跑一次：抓数 → 写 CSV → 内容有变化才提交。上午跑的是初步版，18:00 那次补全机构晚报的数据。
+
+只提交 CSV，不提交数据库。想在本地复现线上数据：
+
+```sh
+git pull && python etf_db.py --import
+```
 
 ### 项目结构
 
 ```text
-etf_core.py               核心数据层：抓取、解析、入库、口径计算（唯一真相源）
+etf_core.py               核心数据层：抓取、解析、入库、CSV 快照、口径计算（唯一真相源）
 flow_quality.py           Farside 严格解析 + NYSE 真实交易日历（唯一实现）
-etf_db.py                 统一入口：抓数 / 出报告 / 机读摘要
-enhanced_etf_report.py    日报：HTML + Playwright 截图
+etf_db.py                 统一入口：抓数 / 出报告 / 导入 CSV / 机读摘要
+enhanced_etf_report.py    日报：HTML + Playwright 截图（可选）
 gen_dashboard.py          长期趋势看板（单文件 HTML，内嵌 ECharts，离线可开）
 etf_health_check.py       每日巡检（看门狗），正常只输出 [SILENT]
 etf_completion_check.py   17:00 补全复核，判断上午的初步版是否已补齐
-test_etf.py               ETF 回归测试（36 项离线 + 4 项联网）
+test_etf.py               ETF 回归测试（54 项离线 + 4 项联网）
 test_scripts.py           维护脚本与离线边界测试
+data/*.csv                提交进 Git 的数据快照（真相源），见 data/README.md
 fixtures/                 历史源表回归样本
 market-digest/            独立日报模块、源配置、测试与路线图
 scripts/check.py          两套测试与编译统一入口

@@ -336,6 +336,97 @@ class PriceTests(unittest.TestCase):
             conn.close()
 
 
+class SnapshotTests(unittest.TestCase):
+    """CSV 快照必须能无损往返 —— 它是提交进 Git 的数据真相源。
+
+    两个致命退化必须被拦住：
+      1. NULL 被写成 0.0（「未报送」变「零流入」，污染 7/30 日窗口）
+      2. 导出不幂等（每天都在制造无意义 diff，Git 历史被噪音淹没）
+    """
+
+    SAMPLE = table(['Date', 'IBIT', 'FBTC', 'Total'],
+                   [['8 Dec 2026', '10.0', '5.0', '15.0'],
+                    ['9 Dec 2026', '-', '-', '0.0']])
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmp, 't.db')
+        self.snap = os.path.join(self.tmp, 'data')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _populate(self):
+        conn = core.connect(self.db)
+        core.init_schema(conn)
+        core.store(conn, 'BTC', ['IBIT', 'FBTC'], fq.parse_table(self.SAMPLE, ['IBIT', 'FBTC']))
+        core.store_prices(conn, {'btc': 40000.5, 'eth': None, 'fg': 20}, date(2026, 12, 9))
+        return conn
+
+    def test_roundtrip_preserves_null_and_numbers(self):
+        conn = self._populate()
+        core.export_csv(conn, self.snap)
+        before_flows = [tuple(r) for r in conn.execute(
+            'SELECT date,asset,ticker,flow FROM flows ORDER BY asset,ticker,date')]
+        before_daily = [tuple(r) for r in conn.execute(
+            'SELECT date,asset,total,published,n_reported,n_active,complete '
+            'FROM daily ORDER BY asset,date')]
+        conn.close()
+
+        fresh = core.connect(os.path.join(self.tmp, 'fresh.db'))
+        counts = core.import_csv(fresh, self.snap)
+        self.assertEqual(counts, {'daily': 2, 'flows': 4, 'prices': 1})
+        self.assertEqual(
+            [tuple(r) for r in fresh.execute(
+                'SELECT date,asset,ticker,flow FROM flows ORDER BY asset,ticker,date')],
+            before_flows)
+        self.assertEqual(
+            [tuple(r) for r in fresh.execute(
+                'SELECT date,asset,total,published,n_reported,n_active,complete '
+                'FROM daily ORDER BY asset,date')],
+            before_daily)
+        # 空串必须回 None，不能变 0.0
+        self.assertIsNone(fresh.execute(
+            "SELECT flow FROM flows WHERE date='2026-12-09' AND ticker='IBIT'").fetchone()[0])
+        self.assertIsNone(fresh.execute(
+            "SELECT total FROM daily WHERE date='2026-12-09'").fetchone()[0])
+        self.assertEqual(fresh.execute(
+            'SELECT COUNT(*) FROM flows WHERE flow IS NULL').fetchone()[0], 2)
+        fresh.close()
+
+    def test_export_is_idempotent(self):
+        """同样的库导出两次字节必须一致，否则每天都会产生假 diff。"""
+        conn = self._populate()
+        core.export_csv(conn, self.snap)
+        first = {t: Path(self.snap, f'{t}.csv').read_bytes() for t in core.SNAPSHOT_COLUMNS}
+        core.export_csv(conn, self.snap)
+        second = {t: Path(self.snap, f'{t}.csv').read_bytes() for t in core.SNAPSHOT_COLUMNS}
+        self.assertEqual(first, second)
+        # 再导一次不应有新涨：行数稳定
+        core.export_csv(conn, self.snap)
+        fresh = core.connect(os.path.join(self.tmp, 'again.db'))
+        self.assertEqual(core.import_csv(fresh, self.snap)['flows'], 4)
+        fresh.close()
+        conn.close()
+
+    def test_prices_excludes_fetch_timestamp(self):
+        """fetched_at 每次都变，写进 CSV 会让每天都有 diff。"""
+        conn = self._populate()
+        core.export_csv(conn, self.snap)
+        header = Path(self.snap, 'prices.csv').read_text(encoding='utf-8').splitlines()[0]
+        self.assertNotIn('fetched_at', header)
+        self.assertEqual(header, 'date,btc_price,eth_price,fear_greed')
+        conn.close()
+
+    def test_empty_cell_is_not_zero(self):
+        self.assertEqual(core._fmt(None), '')
+        self.assertEqual(core._fmt(0.0), '0')
+        self.assertEqual(core._fmt(-6.2), '-6.2')
+        self.assertEqual(core._fmt(True), '1')
+        self.assertIsNone(core._cell('', float))
+        self.assertEqual(core._cell('0.0', float), 0.0)
+
+
 class NetworkFailureTests(unittest.TestCase):
     def test_http_failure_raises(self):
         bad = Mock(status_code=503, text='<html>503</html>')
@@ -474,6 +565,67 @@ class ReportTests(unittest.TestCase):
         self.assertIn('不含最新未补全日', html)
 
 
+class SnapshotGuardTests(unittest.TestCase):
+    """守护已提交的 data/*.csv —— 它是公开仓库里的数据真相源。
+
+    只读 CSV，不碰生产库，所以 CI 上也能跑。查三类会被用户直接看到的错误：
+      1. 关键列/排序丢失（外部脚本按列序解析）
+      2. 伪零日（应 null 的 total 被填成 0）—— 历史事故的根因
+      3. asset 拼错或混入未知资产
+    """
+
+    def setUp(self):
+        self.dir = core.SNAPSHOT_DIR
+        if not os.path.exists(os.path.join(self.dir, 'daily.csv')):
+            self.skipTest('仓库里还没有 data/*.csv 快照')
+
+    def _rows(self, name):
+        import csv
+
+        with open(os.path.join(self.dir, f'{name}.csv'), encoding='utf-8', newline='') as fh:
+            return list(csv.DictReader(fh))
+
+    def test_headers_are_stable(self):
+        for name, expected in core.SNAPSHOT_COLUMNS.items():
+            path = os.path.join(self.dir, f'{name}.csv')
+            with open(path, encoding='utf-8') as fh:
+                header = fh.readline().strip()
+            self.assertEqual(header, ','.join(expected), f'{name}.csv 列序变了')
+
+    def test_assets_are_known_and_counts_sane(self):
+        for name in ('daily', 'flows'):
+            assets = {row['asset'] for row in self._rows(name)}
+            self.assertTrue(assets <= set(core.ASSETS), f'{name}.csv 出现未知资产 {assets}')
+
+        daily = self._rows('daily')
+        self.assertGreater(len(daily), 1000)
+        for row in daily:
+            n_rep = int(row['n_reported'])
+            n_act = int(row['n_active'])
+            self.assertLessEqual(n_rep, n_act, f"{row['date']} {row['asset']} 已报>在册")
+            self.assertIn(row['complete'], ('0', '1'))
+            # 未报送与真实零流必须能区分：n_reported=0 时 total 必须为空
+            if n_rep == 0:
+                self.assertEqual(row['total'], '',
+                                 f"{row['date']} {row['asset']} 是伪零日（total 应为空）")
+
+    def test_flows_use_empty_for_unreported(self):
+        for row in self._rows('flows'):
+            # 空串 = 未报送；'0' = 真实零流。两者绝不可互换。
+            if row['flow'] == '':
+                continue
+            float(row['flow'])   # 非空必须能解析成数字
+
+    def test_sort_order_is_deterministic(self):
+        """导出按 asset,date 排序；顺序变了说明排序逻辑被改坏，会让 diff 全红。"""
+        daily = self._rows('daily')
+        keys = [(row['asset'], row['date']) for row in daily]
+        self.assertEqual(keys, sorted(keys), 'daily.csv 未按 asset,date 排序')
+        flows = self._rows('flows')
+        fkeys = [(row['asset'], row['ticker'], row['date']) for row in flows]
+        self.assertEqual(fkeys, sorted(fkeys), 'flows.csv 未按 asset,ticker,date 排序')
+
+
 class RenderTests(unittest.TestCase):
     """截图 + 布局，只在 --live 下跑（需要 playwright）。"""
 
@@ -574,8 +726,8 @@ def main():
     suite = unittest.TestSuite()
     loader = unittest.TestLoader()
     for cls in (ParseTests, SeverityTests, SummaryTests, CalendarTests,
-                StoreTests, PriceTests, NetworkFailureTests, LiveDatabaseTests,
-                ReportTests):
+                StoreTests, PriceTests, SnapshotTests, SnapshotGuardTests,
+                NetworkFailureTests, LiveDatabaseTests, ReportTests):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     runner = unittest.TextTestRunner(verbosity=2 if verbose else 1)
     return 0 if runner.run(suite).wasSuccessful() else 1

@@ -20,6 +20,24 @@ jobs:
       # 离线套件：不联网、不需要 playwright、不需要生产库
       - run: python -m unittest test_etf test_scripts -v
       - run: python -m py_compile etf_db.py etf_core.py flow_quality.py enhanced_etf_report.py gen_dashboard.py
+      # 证明已提交的 data/*.csv 能独立重建出可用数据库，且往返无损
+      - name: CSV snapshot must rebuild a working database
+        run: |
+          ETF_DB_PATH=/tmp/ci.db python etf_db.py --import --json
+          ETF_DB_PATH=/tmp/ci.db python - <<'PY'
+          import etf_core as core
+          conn = core.connect(readonly=True)
+          try:
+              for asset in core.ASSETS:
+                  series = core.load_series(conn, asset)
+                  assert len(series) > 100, f'{asset} 只有 {len(series)} 天'
+                  bad = [d['date'] for d in series if d['n_reported'] == 0]
+                  assert not bad, f'{asset} 伪零日 {bad[:3]}'
+                  print(f'{asset}: {len(series)} 天，最新 {series[-1]["date"]}，'
+                        f'合计 {series[-1]["total"]}')
+          finally:
+              conn.close()
+          PY
   digest-test:
     runs-on: ubuntu-latest
     defaults:

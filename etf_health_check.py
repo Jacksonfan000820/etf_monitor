@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """ETF 数据健康巡检（看门狗）
 
-每天 10:30 在日报之后运行，检查链路是否正常：
+每天 10:30 在抓数之后运行，检查链路是否正常：
   1. 最新一个应交差的美股交易日是否已入库
   2. 最新交易日的关键基金是否已补全（上午常是初步版）
   3. prices 表是否新鲜
-  4. 今日报告是否生成
+  4. data/*.csv 快照是否与库同步（2026-12-11 起不再出图，改为查快照）
 
 输出契约（定时任务据此决定是否打扰老板）：
   [SILENT]  → 全部正常，静默
@@ -17,7 +17,6 @@
 """
 import os
 import sys
-import glob
 import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -96,16 +95,31 @@ def check(now=None):
     finally:
         conn.close()
 
-    # ---- 4. 今日报告 ----
-    stamp = today.strftime('%Y%m%d')
-    cands = (glob.glob(f'/tmp/etf_report_enhanced_{stamp}*.png')
-             + glob.glob(os.path.join(BASE, f'etf_report_enhanced_{stamp}*.png')))
-    if cands:
-        checked.append(f'今日报告已生成（{len(cands)} 个文件）')
-    elif now.hour >= 10:
-        problems.append('今天还没生成报告截图')
-    else:
-        checked.append('未到出报告时点（10:00），跳过')
+    # ---- 4. CSV 快照 ----
+    snapshot = core.SNAPSHOT_DIR
+    missing = [t for t in core.SNAPSHOT_COLUMNS
+               if not os.path.exists(os.path.join(snapshot, f'{t}.csv'))]
+    if missing:
+        problems.append(f'CSV 快照缺失：{", ".join(missing)}.csv')
+    elif latest_db and now.hour >= 10:
+        snap_path = os.path.join(snapshot, 'daily.csv')
+        try:
+            import csv
+
+            with open(snap_path, encoding='utf-8', newline='') as fh:
+                dates = [row['date'] for row in csv.DictReader(fh)]
+        except Exception as e:  # noqa: BLE001
+            problems.append(f'CSV 快照读不出来：{e}')
+        else:
+            # daily.csv 按 asset,date 排序，最后一行不一定是全局最新日 ——
+            # 必须取所有日期的最大值，否则 ETH 落后一天就会误报成「快照未同步」。
+            last = max(dates) if dates else ''
+            if not last:
+                problems.append('CSV 快照是空的')
+            elif last < latest_db:
+                problems.append(f'CSV 快照停在 {last}，库里已到 {latest_db}（未提交？）')
+            else:
+                checked.append(f'CSV 快照已到 {last}')
 
     return problems, checked
 

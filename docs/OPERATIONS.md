@@ -16,11 +16,22 @@
 
 | 文件 | 内容 | 维护要求 |
 | --- | --- | --- |
-| etf_flows.db | ETF 历史与价格 | 私有保存、修改前备份，不提交 |
-| /tmp/etf_report_enhanced_*.html / png | ETF 日报 | 临时文件，需持久保留时人工复制 |
+| **data/*.csv** | **数据真相源**（daily / flows / prices），纯文本可 diff | **提交进 Git**，由 Actions 自动更新 |
+| etf_flows.db | 本地缓存，可从 CSV 重建 | 私有保存、修改前备份，**不提交**（二进制无法 review） |
+| /tmp/etf_report_enhanced_*.html / png | 日报截图 | 默认不生成；`--report` 才出，临时文件 |
 | etf_trend_dashboard.html | 长期趋势看板（单文件，内嵌 ECharts） | 版本管理内保留，`gen_dashboard.py` 可重建 |
 | market-digest/out/ | JSON / 文本日报 | 默认不提交；分享前核对内容许可及隐私 |
 | 私有 X 导出 | 用户授权提供的记录 | 存私有目录，不放 Git、CI artifact 或公开 issue |
+
+### CSV 快照的运维要点
+
+- **导出于抓数末尾自动完成**，不需要单独命令。想手动重导：`python -c "import etf_core as c; cn=c.connect(readonly=True); c.export_csv(cn)"`。
+- **导出是幂等的**：库没变就不会有新文件内容，所以 Git 不会产生空提交。若发现每天都有
+  无意义 diff，先查是不是把 `fetched_at` 之类的时间戳写进去了。
+- **`prices.csv` 故意不含 `fetched_at`**。原因同上：每次运行都变的字段会让编年史变成噪音。
+- **本地重建**：`python etf_db.py --import`（不联网）。CI 也用它验证「CSV 能独立重建出可用库」。
+- **有变化也有可能在无交易日发生**：Farside 会回改历史行（机构补报），这类修正同样会被提交，
+  这是期望行为，不是 bug。看 `git log -- data/daily.csv` 能追到是哪天改了什么。
 
 SQLite 备份应在脚本不运行时进行，或使用 SQLite backup API 获得一致快照。备份也包含历史数据，按同样权限保存。恢复时先在独立副本验证，不覆盖唯一原库。不要手工删除数据库来解决 schema 问题。
 

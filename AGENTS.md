@@ -76,13 +76,32 @@ ticker，Farside 调表头后同一列在不同日期代表不同基金（`GBTC`
 
 ```bash
 cd /Users/a1/Documents/ai+探索/ETF监控
-/usr/bin/python3 etf_db.py              # 抓数 + 入库 + 出图（约 2.4s）
-/usr/bin/python3 etf_db.py --fetch      # 只入库
-/usr/bin/python3 etf_db.py --report     # 只出图（不联网）
+/usr/bin/python3 etf_db.py              # 抓数 + 入库 + 导 CSV（约 2s，默认不出图）
+/usr/bin/python3 etf_db.py --report     # 只出图（可选，不联网）
+/usr/bin/python3 etf_db.py --import     # 从 data/*.csv 回灌库（不联网）
 /usr/bin/python3 gen_dashboard.py       # 趋势看板
-/usr/bin/python3 test_etf.py            # 36 项离线自测
+/usr/bin/python3 test_etf.py            # 54 项离线自测
 /usr/bin/python3 test_etf.py --live     # 追加联网 + 截图
 ```
+
+> **默认不出日报图**（2026-12-11 主人定）：只抓数、存 CSV。图片要显式 `--report`。
+
+## 数据存储（v3.1，2026-12-11）
+
+**真相源是 `data/*.csv`，提交进 Git；`etf_flows.db` 只是本地缓存。**
+
+| 文件 | 内容 | 排序 |
+|---|---|---|
+| `data/daily.csv` | `date,asset,total,published,n_reported,n_active,complete` | asset,date |
+| `data/flows.csv` | `date,asset,ticker,flow` | asset,ticker,date |
+| `data/prices.csv` | `date,btc_price,eth_price,fear_greed` | date |
+
+- **空串 = 未报送，`0` = 真实零流**。绝不可互换（历史事故根因）。
+- `prices.csv` **不含 `fetched_at`**：那是每次运行都变的时间戳，写进去会天天制造假 diff。
+- 导出幂等，内容没变 Git 不会产生提交。
+- 字段语义给外部看的版本在 `data/README.md`。
+
+自动运行：`.github/workflows/etf-flows.yml`，周一至周六北京 10:30 + 18:00，抓完自动提交 CSV。
 
 两套测试（按目录分开跑）：
 
