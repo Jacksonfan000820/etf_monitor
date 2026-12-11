@@ -120,15 +120,33 @@ cd /Users/a1/Documents/ai+探索/ETF监控
 解析全程 fail-closed：未知列、行宽不符、合并单元格、明细≠Total、同日冲突，一律抛
 `ValueError`，绝不"猜一格继续跑"。
 
-## 定时任务
+## 定时任务（2026-12-11 大改：抓数全交 GitHub，本地只拉取）
 
-| 任务 | 频率 | automation id |
-|---|---|---|
-| ETF 资金流向日报 | 每天 10:00 | `automation-1786434400070` |
-| 数据健康巡检 | 每天 10:30 | `d034b41b-f4e4-4318-8d68-110f54cbc95a` |
-| 补全复核 | 每天 17:00 | `f16e3207-8162-495b-98ca-b7fe61972a86` |
+**抓数已全部交给 GitHub Actions**，本机不再联网抓 Farside、不再出图。本地只剩「拉取 + 通知」。
 
-日报投递：WorkBuddy 会话 + Obsidian `04-投资/ETF资金流向.md` + 邮件。
+| 任务 | 频率 | 状态 | 说明 |
+|---|---|---|---|
+| `etf-flows.yml`（GitHub Actions） | 周一至周六 10:30 / 18:00 | ✅ 主力 | 抓数 → 提交 data/*.csv |
+| 个人事务提醒中枢（含 ETF 块） | 每天 09:00 | ✅ 唯一推送 | `71fc9e92-e5b3-4217-8d46-c9e99ba91910` |
+| ETF 资金流向日报 | 每天 10:00 | ⏸ 已暂停 | 出图那套，被 GitHub + 09:00 简报取代 |
+| 数据健康巡检 | 每天 10:30 | ⏸ 已暂停 | GitHub Actions 自身失败会发邮件 |
+| 补全复核 | 每天 17:00 | ⏸ 已暂停 | GitHub 18:00 那趟已覆盖 |
+| 晚间 ETF 资金流 | 每天 21:00 | ⏸ 已暂停 | 与 09:00 重复，已合并 |
+
+**本地通知链路**（`~/Documents/提醒器/etf_brief.py`）：
+
+```
+git pull（拉 GitHub 提交的 data/*.csv）
+  → etf_db.py --import（回灌本地 etf_flows.db）
+    → 输出等宽文本块 → 09:00 邮件
+```
+
+`etf_brief.py --pull` 干前两步；`--refresh` 保留为别名。**这个脚本 2026-12-11 重写过**：
+旧版读 `btc_flows` / `eth_flows`（v3 已改名 `*_legacy`），从重构起就一直报
+`no such table`，提醒已坏了近一天。新版直接读 `daily` 表，并按 v3 口径处理 NULL。
+
+> ⚠️ 本地跑 `etf_db.py`（不带参数）会联网抓数并改写 `data/prices.csv` 的今日价格行。
+> 想只同步不抓数，用 `etf_db.py --import`。
 
 GitHub Actions 侧（远端）：`.github/workflows/tests.yml` 跑两套测试，
 `market-digest.yml` 每天 09:00 Asia/Shanghai 出摘要（默认不发送）。
