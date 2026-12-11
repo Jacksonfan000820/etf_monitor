@@ -196,6 +196,7 @@ GitHub Actions Secrets 提供，不放在代码、命令参数、日志或公共
 
 ## 运行与维护
 
+- [变更记录](CHANGELOG.md)：每个版本改了什么、修了哪些 bug。
 - [运行手册](docs/OPERATIONS.md)：运行前检查、数据状态、故障排查、备份和发布。
 - [贡献指南](docs/CONTRIBUTING.md)：开发约定、测试、变更说明与提交流程。
 - [安全说明](docs/SECURITY.md)：敏感数据、源站边界与漏洞报告。
